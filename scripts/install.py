@@ -25,6 +25,12 @@ CODEX_MODEL_INSTRUCTIONS_VALUE = "~/.codex/instructions/mode_arbiter_codex.md"
 
 AGY_HOOK_KEY = "mode-arbiter"
 AGY_HOOK_COMMAND = "python3 ~/.gemini/config/mode-arbiter/mode_arbiter_hook.py"
+ORCH_BEGIN = "<!-- BEGIN MODE-ARBITER ORCHESTRATION -->"
+ORCH_END = "<!-- END MODE-ARBITER ORCHESTRATION -->"
+ORCH_BLOCK_RE = re.compile(
+    rf"{re.escape(ORCH_BEGIN)}.*?{re.escape(ORCH_END)}\n?",
+    re.DOTALL,
+)
 
 
 def timestamp() -> str:
@@ -120,12 +126,14 @@ def uninstall_codex(home: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def agy_paths(home: Path) -> tuple[Path, Path, Path]:
-    gemini_config = home / ".gemini" / "config"
+def agy_paths(home: Path) -> tuple[Path, Path, Path, Path]:
+    gemini_dir = home / ".gemini"
+    gemini_config = gemini_dir / "config"
     return (
         gemini_config,
         gemini_config / "mode-arbiter",
         gemini_config / "hooks.json",
+        gemini_dir / "GEMINI.md",
     )
 
 
@@ -141,12 +149,66 @@ def parse_models_arg(raw_models: list[str] | None) -> list[str] | None:
     return models or None
 
 
+def install_agy_orchestration_policy(gemini_md_path: Path) -> None:
+    policy_body = (ROOT / "agy" / "orchestration_policy.md").read_text(encoding="utf-8").strip()
+    managed_block = f"{ORCH_BEGIN}\n{policy_body}\n{ORCH_END}\n"
+
+    gemini_md_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = gemini_md_path.read_text(encoding="utf-8") if gemini_md_path.exists() else ""
+
+    if not existing.strip():
+        gemini_md_path.write_text(managed_block, encoding="utf-8")
+        print(f"wrote orchestration policy to {gemini_md_path}")
+        return
+
+    # Upgrade an unmarked exact copy cleanly without duplicating it
+    if existing.strip() == policy_body:
+        gemini_md_path.write_text(managed_block, encoding="utf-8")
+        print(f"wrapped orchestration policy markers in {gemini_md_path}")
+        return
+
+    if ORCH_BLOCK_RE.search(existing):
+        updated = ORCH_BLOCK_RE.sub(lambda _: managed_block, existing, count=1)
+        if updated == existing:
+            print(f"orchestration policy already up to date in {gemini_md_path}")
+            return
+        backup_file(gemini_md_path)
+        gemini_md_path.write_text(updated, encoding="utf-8")
+        print(f"updated orchestration policy block in {gemini_md_path}")
+        return
+
+    backup_file(gemini_md_path)
+    sep = "" if existing.endswith("\n\n") else ("\n" if existing.endswith("\n") else "\n\n")
+    gemini_md_path.write_text(existing + sep + managed_block, encoding="utf-8")
+    print(f"appended orchestration policy block to {gemini_md_path}")
+
+
+def uninstall_agy_orchestration_policy(gemini_md_path: Path) -> None:
+    if not gemini_md_path.exists():
+        return
+    existing = gemini_md_path.read_text(encoding="utf-8")
+    if not existing.strip():
+        return
+
+    policy_body = (ROOT / "agy" / "orchestration_policy.md").read_text(encoding="utf-8").strip()
+    if ORCH_BLOCK_RE.search(existing):
+        backup_file(gemini_md_path)
+        cleaned = ORCH_BLOCK_RE.sub("", existing).strip()
+        gemini_md_path.write_text((cleaned + "\n") if cleaned else "", encoding="utf-8")
+        print(f"removed orchestration policy block from {gemini_md_path}")
+    elif existing.strip() == policy_body:
+        backup_file(gemini_md_path)
+        gemini_md_path.write_text("", encoding="utf-8")
+        print(f"cleared orchestration policy from {gemini_md_path}")
+
+
 def install_agy(
     home: Path,
     models: list[str] | None = None,
     reminder_interval: int | None = None,
+    include_orchestration: bool = True,
 ) -> None:
-    gemini_config, target_dir, hooks_path = agy_paths(home)
+    gemini_config, target_dir, hooks_path, gemini_md_path = agy_paths(home)
     gemini_config.mkdir(parents=True, exist_ok=True)
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -216,9 +278,12 @@ def install_agy(
     )
     print(f"updated {hooks_path} (hook key: '{AGY_HOOK_KEY}')")
 
+    if include_orchestration:
+        install_agy_orchestration_policy(gemini_md_path)
+
 
 def uninstall_agy(home: Path) -> None:
-    _, target_dir, hooks_path = agy_paths(home)
+    _, target_dir, hooks_path, gemini_md_path = agy_paths(home)
     if target_dir.exists():
         shutil.rmtree(target_dir)
         print(f"removed {target_dir}")
@@ -239,6 +304,8 @@ def uninstall_agy(home: Path) -> None:
                 )
                 print(f"removed '{AGY_HOOK_KEY}' from {hooks_path}")
 
+    uninstall_agy_orchestration_policy(gemini_md_path)
+
 
 # ---------------------------------------------------------------------------
 # CLI entrypoint
@@ -248,7 +315,7 @@ def uninstall_agy(home: Path) -> None:
 def prompt_target_interactively() -> set[str]:
     print("Select platform target:")
     print("  [1] OpenAI Codex (~/.codex)")
-    print("  [2] Google Antigravity / agy (~/.gemini/config)")
+    print("  [2] Google Antigravity / agy (~/.gemini)")
     print("  [3] Both")
     choice = input("Enter choice [1/2/3]: ").strip().lower()
     if choice in ("1", "codex"):
@@ -273,7 +340,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--agy",
         action="store_true",
-        help="Target Google Antigravity / agy (~/.gemini/config)",
+        help="Target Google Antigravity / agy (~/.gemini)",
     )
     parser.add_argument(
         "--all",
@@ -294,6 +361,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--reminder-interval",
         type=int,
         help="For --agy: inject a short causal reminder every N user turns (default: 0 = off)",
+    )
+    parser.add_argument(
+        "--no-orchestration",
+        action="store_true",
+        help="For --agy: skip installing the Subagent & Workflow Orchestration Policy block into ~/.gemini/GEMINI.md",
     )
     parser.add_argument(
         "--uninstall",
@@ -353,6 +425,7 @@ def main() -> None:
             home,
             models=parse_models_arg(args.models),
             reminder_interval=args.reminder_interval,
+            include_orchestration=not args.no_orchestration,
         )
 
     notes: list[str] = []
@@ -360,7 +433,7 @@ def main() -> None:
         notes.append("Restart Codex or open a new Codex session.")
     if "agy" in targets:
         notes.append(
-            "Start a new agy / Antigravity session (or switch model to Neon) for the hook to take effect."
+            "Global GEMINI.md rules apply immediately on the next turn; start a new session or switch to Neon for the PreInvocation hook."
         )
     print("\nDone. " + " ".join(notes))
 

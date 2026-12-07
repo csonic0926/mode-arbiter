@@ -39,24 +39,27 @@ cd mode-arbiter
 
 ## Platform 1: Google Antigravity (`agy`)
 
-### Why a `PreInvocation` hook instead of `GEMINI.md`?
+### Two-layer architecture: Lead-Architect Orchestration + Model-Scoped Causal Hook
 
-Static global rules (`~/.gemini/GEMINI.md`) and global skills load on **every** model. If you want strong reasoning models (such as **Carbon**) to run in a completely clean, zero-overhead environment while giving weaker causal / associative models (such as **Neon**) explicit causal checkpoints and attention anchors, static rules cannot filter by model.
+Static global rules (`~/.gemini/GEMINI.md`) load on **every** model, whereas `PreInvocation` hooks inspect `modelName` dynamically. The `--agy` installer combines both cleanly:
 
-The `--agy` target installs a lightweight `PreInvocation` lifecycle hook that reads `modelName` before inference:
-
-- **Non-target models (e.g., Carbon):** returns `{}` immediately—zero tokens injected, zero global skills added.
-- **Target models (default: `neon`):** injects the self-contained `mode_arbiter_neon.md` instruction once per conversation (and cleanly activates or deactivates if you switch models mid-session).
+1. **Global Orchestration Policy (`~/.gemini/GEMINI.md`, managed marker block):**
+   - Overrides the built-in *"Default to `inherit`"* subagent restriction across `invoke_subagent` and `run_workflow` (`agent(..., model=...)`).
+   - Calibrates model tier (`flash_lite` / `flash` / `pro` / `inherit`) and reasoning `effort` across the full spectrum—delegating bounded recon and well-scoped implementation to lighter tiers while keeping architecture, primary core-file evidence, math/invariant audits, and adversarial red-teaming on `pro` / `inherit` (with a 1-strike circuit breaker to take over directly if a lighter worker stalls).
+   - *(Pass `./install.sh --agy --no-orchestration` if you only want the Neon hook without modifying `~/.gemini/GEMINI.md`.)*
+2. **Model-Scoped Causal & Attention Hook (`~/.gemini/config/hooks.json` → `PreInvocation`):**
+   - **Non-target models (e.g., Carbon):** returns `{}` immediately—zero Mode Arbiter tokens injected, keeping the lead model's reasoning environment clean.
+   - **Target models (default: `neon`):** injects the self-contained `mode_arbiter_neon.md` causal/attention scaffolding once per conversation (and cleanly activates or deactivates across mid-session model switches).
 
 ### Installed files (`--agy`)
 
 ```text
+~/.gemini/GEMINI.md                                  # Managed orchestration block (preserves your other rules)
+~/.gemini/config/hooks.json                          # Merged 'mode-arbiter' key (backs up existing hooks.json)
 ~/.gemini/config/mode-arbiter/mode_arbiter_neon.md
 ~/.gemini/config/mode-arbiter/mode_arbiter_hook.py
 ~/.gemini/config/mode-arbiter/config.json
 ```
-
-It also non-destructively merges a `"mode-arbiter"` entry into `~/.gemini/config/hooks.json` (backing up any existing `hooks.json` first so your other hooks stay intact).
 
 ### Customizing target models & periodic reminders (`agy`)
 
