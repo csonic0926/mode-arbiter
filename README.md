@@ -1,25 +1,93 @@
-# Mode Arbiter for Codex
+# Mode Arbiter
 
 ## Author's Note
 
-> If you miss the human-computer interaction experience of Claude Code back when Opus 4.6 was still available, you can try this Codex model instruction.
+> If you miss the human-computer interaction experience of Claude Code back when Opus 4.6 was still available—or want lightweight, associative models like Neon in Antigravity (`agy`) to reason through causal structure instead of lexical autocomplete—this instruction pack is for you.
 
 ## What this is
 
-Mode Arbiter for Codex is a public, installable instruction pack for local OpenAI Codex users.
+Mode Arbiter is a public, installable instruction and attention-steering pack for **OpenAI Codex** and **Google Antigravity (`agy` CLI / IDE / App)**.
 
-It is intentionally **not** a general LLM prompt collection and not a multi-agent framework. It installs one Codex model instruction file plus four small Codex skills that make local Codex behave more deliberately:
+It is intentionally **not** a general LLM prompt collection and not a multi-agent framework. Depending on your target platform, it installs either a Codex instruction + skill set or a model-scoped Antigravity `PreInvocation` hook so the model behaves more deliberately:
 
-- calibrate the user's real intent before executing;
-- choose between exploratory reasoning and disciplined convergence per turn;
-- reconstruct mathematical objects, state ownership, and causal invariants before changing formal systems;
-- inspect local context before acting on non-trivial tasks;
-- avoid premature "next steps" when the task is not actually done;
-- keep final user-facing replies compressed and useful.
+- calibrate the user's real intent (`Found` vs `Inferred` vs `Target`) and route casual dialogue away from report generation;
+- choose between exploratory reframing (`HSFRM`), disciplined convergence (`HDPRM`), and reciprocal co-construction (`DUET` vs `DELIVERY`) per turn;
+- break associative first-frame lock-in and trace state writers, readers, and causal invariants before mutating code;
+- inspect adjacent local context before committing on non-trivial tasks;
+- avoid premature status reports or "next steps" lists when the objective is not actually done;
+- keep final user-facing replies compressed so every sentence advances the dialogue state.
 
-## Installed files
+---
 
-The installer writes these files into your local Codex config area:
+## Quick install
+
+```bash
+git clone https://github.com/csonic0926/mode-arbiter.git
+cd mode-arbiter
+
+# Install for Google Antigravity (agy) — targets Neon by default, leaves Carbon untouched
+./install.sh --agy
+
+# Install for OpenAI Codex
+./install.sh --codex
+
+# Install for both platforms (or run ./install.sh interactively to pick)
+./install.sh --all
+```
+
+---
+
+## Platform 1: Google Antigravity (`agy`)
+
+### Why a `PreInvocation` hook instead of `GEMINI.md`?
+
+Static global rules (`~/.gemini/GEMINI.md`) and global skills load on **every** model. If you want strong reasoning models (such as **Carbon**) to run in a completely clean, zero-overhead environment while giving weaker causal / associative models (such as **Neon**) explicit causal checkpoints and attention anchors, static rules cannot filter by model.
+
+The `--agy` target installs a lightweight `PreInvocation` lifecycle hook that reads `modelName` before inference:
+
+- **Non-target models (e.g., Carbon):** returns `{}` immediately—zero tokens injected, zero global skills added.
+- **Target models (default: `neon`):** injects the self-contained `mode_arbiter_neon.md` instruction once per conversation (and cleanly activates or deactivates if you switch models mid-session).
+
+### Installed files (`--agy`)
+
+```text
+~/.gemini/config/mode-arbiter/mode_arbiter_neon.md
+~/.gemini/config/mode-arbiter/mode_arbiter_hook.py
+~/.gemini/config/mode-arbiter/config.json
+```
+
+It also non-destructively merges a `"mode-arbiter"` entry into `~/.gemini/config/hooks.json` (backing up any existing `hooks.json` first so your other hooks stay intact).
+
+### Customizing target models & periodic reminders (`agy`)
+
+By default, Mode Arbiter activates when the model name contains `neon` and injects once per session (`reminder_interval = 0`). You can tune this at install time or by editing `~/.gemini/config/mode-arbiter/config.json`:
+
+```bash
+# Target multiple model families (or use '*' for all models)
+./install.sh --agy --models neon flash
+
+# Inject a short 1-line causal reminder every 4 user turns to test long-session retention
+./install.sh --agy --reminder-interval 4
+```
+
+`~/.gemini/config/mode-arbiter/config.json`:
+
+```json
+{
+  "target_models": [
+    "neon"
+  ],
+  "instruction_file": "mode_arbiter_neon.md",
+  "reminder_interval": 0,
+  "reminder_text": "[Mode Arbiter Reminder] Anchor on causal structure rather than lexical association..."
+}
+```
+
+---
+
+## Platform 2: OpenAI Codex
+
+### Installed files (`--codex`)
 
 ```text
 ~/.codex/instructions/mode_arbiter_codex.md
@@ -29,108 +97,72 @@ The installer writes these files into your local Codex config area:
 ~/.codex/skills/codex-continuation-phase-gate/SKILL.md
 ```
 
-It also updates `~/.codex/config.toml` with:
+It also updates `~/.codex/config.toml` (creating a timestamped backup if the file already exists):
 
 ```toml
 model_instructions_file = "~/.codex/instructions/mode_arbiter_codex.md"
 ```
 
-If `~/.codex/config.toml` already exists, the installer creates a timestamped backup before editing it.
+### Included Codex skills
 
-## Quick install
+- **`codex-user-intent-task-calibration`**: separates explicit evidence from likely intent at turn entry and routes the turn as either `execution` or `conversation` (with artifact-scope protection).
+- **`codex-dialogue-state-compression`**: strips filler from final execution replies so every sentence moves the conversation forward.
+- **`codex-conversation-mode`**: keeps casual dialogue human and proportional instead of turning chat into a structured report.
+- **`codex-continuation-phase-gate`**: prevents half-finished reconnaissance inside unresolved task loops from being presented as a final answer.
 
-```bash
-git clone https://github.com/csonic0926/mode-arbiter.git
-cd mode-arbiter
-./install.sh
+*(On `agy`, these four lifecycle behaviors are distilled directly into `mode_arbiter_neon.md` so no global skills pollute non-target models.)*
+
+---
+
+## Visible mode header
+
+Mode Arbiter surfaces a compact conditioning anchor at the start of every response.
+
+On **Antigravity (`agy` / Neon)** (dual-axis reasoning + collaboration):
+
+```text
+HSFRM: dominant
+HDPRM: guardrail
+COLLAB: duet
 ```
 
-Then restart Codex or open a new Codex session.
-
-## Manual install
-
-```bash
-mkdir -p ~/.codex/instructions
-mkdir -p ~/.codex/skills
-
-cp mode_arbiter_codex.md ~/.codex/instructions/mode_arbiter_codex.md
-cp -R skills/codex-user-intent-task-calibration ~/.codex/skills/
-cp -R skills/codex-dialogue-state-compression ~/.codex/skills/
-cp -R skills/codex-conversation-mode ~/.codex/skills/
-cp -R skills/codex-continuation-phase-gate ~/.codex/skills/
-```
-
-Then add this to `~/.codex/config.toml`:
-
-```toml
-model_instructions_file = "~/.codex/instructions/mode_arbiter_codex.md"
-```
-
-## The two modes
-
-The instruction pack makes Codex surface a small mode header at the start of every response:
+On **Codex**:
 
 ```text
 HSFRM: dominant
 HDPRM: guardrail
 ```
 
-**HSFRM** is the exploratory mode. It helps with ambiguous, open-ended, creative, or reframing-heavy work.
+- **HSFRM** is the exploratory and causal-reframing mode for ambiguous, open-ended, or framing-unstable work.
+- **HDPRM** is the evidence-bound convergence mode for constrained, implementation-heavy, or correctness-sensitive work.
+- **COLLAB** (`delivery` vs `duet`) distinguishes turns ready for self-contained closure from turns where surfacing an open causal gap or tradeoff fork lets human judgment steer the frame.
 
-**HDPRM** is the disciplined convergence mode. It helps with constrained, implementation-heavy, evidence-bound, or correctness-sensitive work.
+If you prefer not to render the header, edit the `<visible_mode_header>` block in `agy/mode_arbiter_neon.md` or `mode_arbiter_codex.md` and re-run `./install.sh`.
 
-Most useful Codex work is hybrid: one mode leads and the other acts as a guardrail.
-
-## Included skills
-
-### `codex-user-intent-task-calibration`
-
-Runs at the start of a new or redirected real user request. It separates explicit evidence from likely intent, then routes the turn as either execution or conversation.
-
-### `codex-dialogue-state-compression`
-
-Runs for final user-facing replies after execution tasks. It removes filler and keeps only sentences that move the conversation forward.
-
-### `codex-conversation-mode`
-
-Runs when the request is conversation rather than execution. It keeps Codex from turning casual dialogue into a report.
-
-### `codex-continuation-phase-gate`
-
-Runs for intermediate executor-facing outputs inside unresolved Codex task loops. It prevents half-finished inspection from being presented as a final answer.
+---
 
 ## Updating
 
 ```bash
 cd mode-arbiter
 git pull
-./install.sh
+./install.sh --agy    # or --codex / --all
 ```
+
+Re-running `--agy` preserves your existing `target_models` and `reminder_interval` in `~/.gemini/config/mode-arbiter/config.json` unless you pass `--models` or `--reminder-interval` to override them.
 
 ## Uninstalling
 
-Remove the installed files:
-
 ```bash
-rm -f ~/.codex/instructions/mode_arbiter_codex.md
-rm -rf ~/.codex/skills/codex-user-intent-task-calibration
-rm -rf ~/.codex/skills/codex-dialogue-state-compression
-rm -rf ~/.codex/skills/codex-conversation-mode
-rm -rf ~/.codex/skills/codex-continuation-phase-gate
+# Uninstall from Antigravity (removes ~/.gemini/config/mode-arbiter and cleans only the 'mode-arbiter' key in hooks.json)
+./install.sh --agy --uninstall
+
+# Uninstall from Codex
+./install.sh --codex --uninstall
+
+# Uninstall from both
+./install.sh --all --uninstall
 ```
-
-Then remove or change this line in `~/.codex/config.toml`:
-
-```toml
-model_instructions_file = "~/.codex/instructions/mode_arbiter_codex.md"
-```
-
-## Notes and limitations
-
-- This repo targets local OpenAI Codex workflows.
-- It assumes Codex can read `~/.codex/instructions` and `~/.codex/skills`.
-- It does not try to support Claude Code, ChatGPT custom instructions, Anthropic API, Gemini, or generic agent frameworks.
-- The visible mode header is intentional. If you dislike that style, edit the `visible_mode_header` block in `mode_arbiter_codex.md`.
 
 ## License
 

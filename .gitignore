@@ -1,4 +1,6 @@
 eval/results/
 __pycache__/
-*.pyc
+*.py[cod]
 .env
+.DS_Store
+*/.DS_Store
