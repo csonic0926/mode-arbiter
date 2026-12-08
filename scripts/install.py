@@ -359,7 +359,7 @@ def uninstall_agy(home: Path) -> None:
                 print(f"removed '{AGY_HOOK_KEY}' from {hooks_path}")
 
     uninstall_agy_orchestration_policy(gemini_md_path)
-    repo_mem_dir = gemini_config / "repo-memory"
+    repo_mem_dir = home / ".gemini" / "repo-memory"
     if repo_mem_dir.exists():
         print(f"preserved saved repo handoff memories in {repo_mem_dir}")
 
@@ -432,7 +432,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--memory-mode",
         choices=["auto", "claude", "standalone"],
-        help="For --agy: durable MEMORY.md storage ('auto' shares ~/.claude/projects/<slug>/memory when ~/.claude exists; 'standalone' uses ~/.gemini/config/repo-memory)",
+        help="For --agy: durable MEMORY.md storage ('auto' shares ~/.claude/projects/<slug>/memory when ~/.claude exists; 'standalone' uses ~/.gemini/repo-memory)",
     )
     parser.add_argument(
         "--uninstall",

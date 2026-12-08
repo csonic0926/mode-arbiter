@@ -125,9 +125,6 @@ def resolve_storage_dirs(repo_root: Path, mem_cfg: dict[str, Any]) -> tuple[Path
     slug_logical = claude_slug(str(repo_root))
     slug_resolved = claude_slug(str(repo_root.resolve()))
 
-    handoff_base = h / ".gemini" / "config" / "repo-memory"
-    handoff_dir = handoff_base / slug_logical
-
     mode = str(mem_cfg.get("mode") or "auto").strip().lower()
     claude_root = h / ".claude"
     use_claude = mode == "claude" or (mode == "auto" and claude_root.is_dir())
@@ -140,13 +137,13 @@ def resolve_storage_dirs(repo_root: Path, mem_cfg: dict[str, Any]) -> tuple[Path
             and (projects_dir / slug_resolved).exists()
             and not (projects_dir / slug_logical).exists()
         ):
-            durable_dir = projects_dir / slug_resolved / "memory"
+            proj_dir = projects_dir / slug_resolved
         else:
-            durable_dir = projects_dir / slug_logical / "memory"
-        return durable_dir, handoff_dir, "claude"
+            proj_dir = projects_dir / slug_logical
+        return proj_dir / "memory", proj_dir / "agy-handoff", "claude"
 
-    durable_dir = handoff_dir / "memory"
-    return durable_dir, handoff_dir, "standalone"
+    standalone_proj = h / ".gemini" / "repo-memory" / slug_logical
+    return standalone_proj / "memory", standalone_proj / "agy-handoff", "standalone"
 
 
 def sha256_bytes(data: bytes) -> str:
