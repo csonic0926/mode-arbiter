@@ -25,6 +25,7 @@ CODEX_MODEL_INSTRUCTIONS_VALUE = "~/.codex/instructions/mode_arbiter_codex.md"
 
 AGY_HOOK_KEY = "mode-arbiter"
 AGY_HOOK_COMMAND = "python3 ~/.gemini/config/mode-arbiter/mode_arbiter_hook.py"
+AGY_MEMORY_HOOK_COMMAND = "python3 ~/.gemini/config/mode-arbiter/repo_memory_hook.py"
 ORCH_BEGIN = "<!-- BEGIN MODE-ARBITER ORCHESTRATION -->"
 ORCH_END = "<!-- END MODE-ARBITER ORCHESTRATION -->"
 ORCH_BLOCK_RE = re.compile(
@@ -207,6 +208,8 @@ def install_agy(
     models: list[str] | None = None,
     reminder_interval: int | None = None,
     include_orchestration: bool = True,
+    enable_memory: bool | None = None,
+    memory_mode: str | None = None,
 ) -> None:
     gemini_config, target_dir, hooks_path, gemini_md_path = agy_paths(home)
     gemini_config.mkdir(parents=True, exist_ok=True)
@@ -221,18 +224,30 @@ def install_agy(
         target_dir / "mode_arbiter_hook.py",
         executable=True,
     )
+    copy_file(
+        ROOT / "agy" / "repo_memory_hook.py",
+        target_dir / "repo_memory_hook.py",
+        executable=True,
+    )
 
-    # Merge config.json so existing user tweaks survive `git pull && ./install.sh --agy`
-    # unless explicitly overridden via CLI flags.
+    # Merge config.json (including nested repo_memory defaults) so existing user tweaks
+    # survive `git pull && ./install.sh --agy` unless explicitly overridden via CLI flags.
     template_cfg: dict[str, Any] = json.loads(
         (ROOT / "agy" / "config.json").read_text(encoding="utf-8")
     )
+    default_mem_cfg = dict(template_cfg.get("repo_memory") or {})
+
     dst_cfg_path = target_dir / "config.json"
     if dst_cfg_path.exists():
         try:
             existing_cfg = json.loads(dst_cfg_path.read_text(encoding="utf-8"))
             if isinstance(existing_cfg, dict):
+                existing_mem = existing_cfg.get("repo_memory")
                 template_cfg.update(existing_cfg)
+                merged_mem = dict(default_mem_cfg)
+                if isinstance(existing_mem, dict):
+                    merged_mem.update(existing_mem)
+                template_cfg["repo_memory"] = merged_mem
         except Exception:
             pass
 
@@ -241,6 +256,13 @@ def install_agy(
     if reminder_interval is not None:
         template_cfg["reminder_interval"] = max(0, reminder_interval)
 
+    mem_cfg = dict(template_cfg.get("repo_memory") or default_mem_cfg)
+    if enable_memory is not None:
+        mem_cfg["enabled"] = enable_memory
+    if memory_mode is not None:
+        mem_cfg["mode"] = memory_mode
+    template_cfg["repo_memory"] = mem_cfg
+
     dst_cfg_path.write_text(
         json.dumps(template_cfg, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -248,7 +270,8 @@ def install_agy(
     print(
         f"wrote {dst_cfg_path} "
         f"(target_models={template_cfg.get('target_models')}, "
-        f"reminder_interval={template_cfg.get('reminder_interval')})"
+        f"reminder_interval={template_cfg.get('reminder_interval')}, "
+        f"repo_memory={mem_cfg.get('enabled')}/{mem_cfg.get('mode')})"
     )
 
     # Non-destructively merge into ~/.gemini/config/hooks.json
@@ -262,16 +285,47 @@ def install_agy(
                 raise ValueError(f"{hooks_path} must contain a top-level JSON object.")
             hooks_data = parsed
 
-    hooks_data[AGY_HOOK_KEY] = {
+    pre_handlers: list[dict[str, Any]] = [
+        {
+            "type": "command",
+            "command": AGY_HOOK_COMMAND,
+            "timeout": 10,
+        }
+    ]
+    hook_entry: dict[str, Any] = {
         "enabled": True,
-        "PreInvocation": [
+        "PreInvocation": pre_handlers,
+    }
+
+    if mem_cfg.get("enabled", True):
+        pre_handlers.append(
             {
                 "type": "command",
-                "command": AGY_HOOK_COMMAND,
+                "command": AGY_MEMORY_HOOK_COMMAND,
                 "timeout": 10,
             }
-        ],
-    }
+        )
+        hook_entry["PostToolUse"] = [
+            {
+                "matcher": "write_file|edit_file",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": AGY_MEMORY_HOOK_COMMAND,
+                        "timeout": 10,
+                    }
+                ],
+            }
+        ]
+        hook_entry["Stop"] = [
+            {
+                "type": "command",
+                "command": AGY_MEMORY_HOOK_COMMAND,
+                "timeout": 10,
+            }
+        ]
+
+    hooks_data[AGY_HOOK_KEY] = hook_entry
     hooks_path.write_text(
         json.dumps(hooks_data, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -283,7 +337,7 @@ def install_agy(
 
 
 def uninstall_agy(home: Path) -> None:
-    _, target_dir, hooks_path, gemini_md_path = agy_paths(home)
+    gemini_config, target_dir, hooks_path, gemini_md_path = agy_paths(home)
     if target_dir.exists():
         shutil.rmtree(target_dir)
         print(f"removed {target_dir}")
@@ -305,6 +359,9 @@ def uninstall_agy(home: Path) -> None:
                 print(f"removed '{AGY_HOOK_KEY}' from {hooks_path}")
 
     uninstall_agy_orchestration_policy(gemini_md_path)
+    repo_mem_dir = gemini_config / "repo-memory"
+    if repo_mem_dir.exists():
+        print(f"preserved saved repo handoff memories in {repo_mem_dir}")
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +422,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-orchestration",
         action="store_true",
-        help="For --agy: skip installing the Subagent & Workflow Orchestration Policy block into ~/.gemini/GEMINI.md",
+        help="For --agy: skip installing the Subagent & Repo Memory Policy block into ~/.gemini/GEMINI.md",
+    )
+    parser.add_argument(
+        "--no-memory",
+        action="store_true",
+        help="For --agy: disable the cross-session per-repo memory & /new handoff hook",
+    )
+    parser.add_argument(
+        "--memory-mode",
+        choices=["auto", "claude", "standalone"],
+        help="For --agy: durable MEMORY.md storage ('auto' shares ~/.claude/projects/<slug>/memory when ~/.claude exists; 'standalone' uses ~/.gemini/config/repo-memory)",
     )
     parser.add_argument(
         "--uninstall",
@@ -426,6 +493,8 @@ def main() -> None:
             models=parse_models_arg(args.models),
             reminder_interval=args.reminder_interval,
             include_orchestration=not args.no_orchestration,
+            enable_memory=False if args.no_memory else (True if args.memory_mode else None),
+            memory_mode=args.memory_mode,
         )
 
     notes: list[str] = []
@@ -433,7 +502,7 @@ def main() -> None:
         notes.append("Restart Codex or open a new Codex session.")
     if "agy" in targets:
         notes.append(
-            "Global GEMINI.md rules apply immediately on the next turn; start a new session or switch to Neon for the PreInvocation hook."
+            "Global GEMINI.md rules and hooks apply immediately; run /new inside any repo to start with lean cross-session memory."
         )
     print("\nDone. " + " ".join(notes))
 

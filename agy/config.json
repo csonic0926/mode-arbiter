@@ -4,5 +4,12 @@
   ],
   "instruction_file": "mode_arbiter_neon.md",
   "reminder_interval": 0,
-  "reminder_text": "[Mode Arbiter Reminder] Anchor on causal structure rather than lexical association: separate Found vs Inferred vs Target, trace state writers/readers before editing, avoid first-frame lock-in, and start every user-facing reply with the 3-line HSFRM / HDPRM / COLLAB header."
+  "reminder_text": "[Mode Arbiter Reminder] Anchor on causal structure rather than lexical association: separate Found vs Inferred vs Target, trace state writers/readers before editing, avoid first-frame lock-in, and start every user-facing reply with the 3-line HSFRM / HDPRM / COLLAB header.",
+  "repo_memory": {
+    "enabled": true,
+    "mode": "auto",
+    "skip_home": true,
+    "max_memory_lines": 120,
+    "max_handoff_lines": 60
+  }
 }

@@ -25,7 +25,7 @@ It is intentionally **not** a general LLM prompt collection and not a multi-agen
 git clone https://github.com/csonic0926/mode-arbiter.git
 cd mode-arbiter
 
-# Install for Google Antigravity (agy) — targets Neon by default, leaves Carbon untouched
+# Install for Google Antigravity (agy) — orchestration + /new repo memory + Neon causal hook
 ./install.sh --agy
 
 # Install for OpenAI Codex
@@ -39,25 +39,33 @@ cd mode-arbiter
 
 ## Platform 1: Google Antigravity (`agy`)
 
-### Two-layer architecture: Lead-Architect Orchestration + Model-Scoped Causal Hook
+### Three-layer architecture: Lead-Architect Orchestration + `/new`-Ready Repo Memory + Model-Scoped Causal Hook
 
-Static global rules (`~/.gemini/GEMINI.md`) load on **every** model, whereas `PreInvocation` hooks inspect `modelName` dynamically. The `--agy` installer combines both cleanly:
+Static global rules (`~/.gemini/GEMINI.md`) load on **every** model, whereas lifecycle hooks inspect `modelName`, `cwd`, and tool events dynamically. The `--agy` installer combines three complementary layers:
 
-1. **Global Orchestration Policy (`~/.gemini/GEMINI.md`, managed marker block):**
+1. **Global Orchestration & Context-Isolation Policy (`~/.gemini/GEMINI.md`, managed marker block):**
    - Overrides the built-in *"Default to `inherit`"* subagent restriction across `invoke_subagent` and `run_workflow` (`agent(..., model=...)`).
-   - Calibrates model tier (`flash_lite` / `flash` / `pro` / `inherit`) and reasoning `effort` across the full spectrum—delegating bounded recon and well-scoped implementation to lighter tiers while keeping architecture, primary core-file evidence, math/invariant audits, and adversarial red-teaming on `pro` / `inherit` (with a 1-strike circuit breaker to take over directly if a lighter worker stalls).
-   - *(Pass `./install.sh --agy --no-orchestration` if you only want the Neon hook without modifying `~/.gemini/GEMINI.md`.)*
-2. **Model-Scoped Causal & Attention Hook (`~/.gemini/config/hooks.json` → `PreInvocation`):**
+   - Calibrates model tier (`flash_lite` / `flash` / `pro` / `inherit`) and reasoning `effort` across the full spectrum—enforcing a **mandatory context-isolation gate** so cross-repo searches, >4-file open-ended discovery, and bulky render/QA loops are delegated to `flash` / `flash_lite` subagents instead of bloating the primary session.
+   - *(Pass `./install.sh --agy --no-orchestration` to skip modifying `~/.gemini/GEMINI.md`.)*
+2. **Cross-Session Per-Repo Memory & `/new` Handoff Hook (`PreInvocation` + `PostToolUse` + `Stop`):**
+   - Designed so you can confidently run **`/new` on every task** without losing repo knowledge or polluted `git status`:
+     - **Durable Repo Memory (`MEMORY.md` + `<topic>.md`)**: Progressive-disclosure index (`<=120` lines inlined; topic files read on demand). In `auto` / `claude` mode, shares `~/.claude/projects/<repo-slug>/memory/` **bi-directionally with Claude Code** so both tools share one project brain; falls back to `~/.gemini/config/repo-memory/<repo-slug>/memory/` when `~/.claude` is absent (or with `--memory-mode standalone`).
+     - **Rolling Task Handoff (`HANDOFF.md`)**: Overwrite-in-place (`<=50` lines) summary of active branch, latest commit/preview URL, completed work, and open blockers, stored out-of-tree under `~/.gemini/config/repo-memory/<repo-slug>/`.
+     - **Zero-Token `Stop` Hook Safety Net (`LAST_SESSION.md`)**: Automatically captures branch, HEAD commit, dirty files, and the last user request + assistant outcome on turn completion (`0` LLM tokens), preserving continuity even if you hit `/new` immediately after a Q&A turn.
+     - **Zero Permission Popups (`<artifactDir>/scratch/repo-memory/` mirror)**: Mirrors repo memory into each session's sandboxed `scratch/repo-memory/` directory and syncs edits back via `PostToolUse` / `Stop`—no `BypassSandbox` or out-of-workspace prompts needed.
+   - *(Pass `./install.sh --agy --no-memory` to disable repo memory, or `--memory-mode claude|standalone` to pin storage location.)*
+3. **Model-Scoped Causal & Attention Hook (`PreInvocation`):**
    - **Non-target models (e.g., Carbon):** returns `{}` immediately—zero Mode Arbiter tokens injected, keeping the lead model's reasoning environment clean.
    - **Target models (default: `neon`):** injects the self-contained `mode_arbiter_neon.md` causal/attention scaffolding once per conversation (and cleanly activates or deactivates across mid-session model switches).
 
 ### Installed files (`--agy`)
 
 ```text
-~/.gemini/GEMINI.md                                  # Managed orchestration block (preserves your other rules)
+~/.gemini/GEMINI.md                                  # Managed orchestration & memory block (preserves your other rules)
 ~/.gemini/config/hooks.json                          # Merged 'mode-arbiter' key (backs up existing hooks.json)
 ~/.gemini/config/mode-arbiter/mode_arbiter_neon.md
 ~/.gemini/config/mode-arbiter/mode_arbiter_hook.py
+~/.gemini/config/mode-arbiter/repo_memory_hook.py
 ~/.gemini/config/mode-arbiter/config.json
 ```
 
@@ -157,7 +165,7 @@ Re-running `--agy` preserves your existing `target_models` and `reminder_interva
 ## Uninstalling
 
 ```bash
-# Uninstall from Antigravity (removes ~/.gemini/config/mode-arbiter and cleans only the 'mode-arbiter' key in hooks.json)
+# Uninstall from Antigravity (removes ~/.gemini/config/mode-arbiter, cleans 'mode-arbiter' in hooks.json & GEMINI.md, preserves saved repo memories)
 ./install.sh --agy --uninstall
 
 # Uninstall from Codex
