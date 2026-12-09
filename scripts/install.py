@@ -210,6 +210,7 @@ def install_agy(
     include_orchestration: bool = True,
     enable_memory: bool | None = None,
     memory_mode: str | None = None,
+    skip_home: bool | None = None,
 ) -> None:
     gemini_config, target_dir, hooks_path, gemini_md_path = agy_paths(home)
     gemini_config.mkdir(parents=True, exist_ok=True)
@@ -261,6 +262,8 @@ def install_agy(
         mem_cfg["enabled"] = enable_memory
     if memory_mode is not None:
         mem_cfg["mode"] = memory_mode
+    if skip_home is not None:
+        mem_cfg["skip_home"] = skip_home
     template_cfg["repo_memory"] = mem_cfg
 
     dst_cfg_path.write_text(
@@ -271,7 +274,8 @@ def install_agy(
         f"wrote {dst_cfg_path} "
         f"(target_models={template_cfg.get('target_models')}, "
         f"reminder_interval={template_cfg.get('reminder_interval')}, "
-        f"repo_memory={mem_cfg.get('enabled')}/{mem_cfg.get('mode')})"
+        f"repo_memory={mem_cfg.get('enabled')}/{mem_cfg.get('mode')}, "
+        f"skip_home={mem_cfg.get('skip_home')})"
     )
 
     # Non-destructively merge into ~/.gemini/config/hooks.json
@@ -435,6 +439,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="For --agy: durable MEMORY.md storage ('auto' shares ~/.claude/projects/<slug>/memory when ~/.claude exists; 'standalone' uses ~/.gemini/repo-memory)",
     )
     parser.add_argument(
+        "--skip-home",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="For --agy: skip (~) or include (--no-skip-home, default) repo memory when cwd is $HOME",
+    )
+    parser.add_argument(
         "--uninstall",
         action="store_true",
         help="Remove installed Mode Arbiter files and config entries for the selected target(s)",
@@ -495,6 +505,7 @@ def main() -> None:
             include_orchestration=not args.no_orchestration,
             enable_memory=False if args.no_memory else (True if args.memory_mode else None),
             memory_mode=args.memory_mode,
+            skip_home=args.skip_home,
         )
 
     notes: list[str] = []

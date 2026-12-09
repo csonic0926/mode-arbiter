@@ -77,7 +77,7 @@ def load_memory_config() -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "enabled": True,
         "mode": "auto",  # "auto" | "claude" | "standalone"
-        "skip_home": True,
+        "skip_home": False,
         "max_memory_lines": 120,
         "max_handoff_lines": 60,
     }

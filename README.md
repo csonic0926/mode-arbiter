@@ -53,7 +53,7 @@ Static global rules (`~/.gemini/GEMINI.md`) load on **every** model, whereas lif
      - **Rolling Task Handoff (`HANDOFF.md`)**: Overwrite-in-place (`<=50` lines) summary of active branch, latest commit/preview URL, completed work, and open blockers, stored out-of-tree in a sibling `agy-handoff/` folder (`~/.claude/projects/<repo-slug>/agy-handoff/` or `~/.gemini/repo-memory/<repo-slug>/agy-handoff/`).
      - **Zero-Token `Stop` Hook Safety Net (`LAST_SESSION.md`)**: Automatically captures branch, HEAD commit, dirty files, and the last user request + assistant outcome on turn completion (`0` LLM tokens), preserving continuity even if you hit `/new` immediately after a Q&A turn.
      - **Zero Permission Popups (`<artifactDir>/scratch/repo-memory/` mirror)**: Mirrors repo memory into each session's sandboxed `scratch/repo-memory/` directory and syncs edits back via `PostToolUse` / `Stop`—no `BypassSandbox` or out-of-workspace prompts needed.
-   - *(Pass `./install.sh --agy --no-memory` to disable repo memory, or `--memory-mode claude|standalone` to pin storage location.)*
+   - *(Pass `./install.sh --agy --no-memory` to disable repo memory, `--memory-mode claude|standalone` to pin storage location, or `--skip-home` / `--no-skip-home` to exclude or include `$HOME`-rooted sessions — `$HOME` is included by default so personal cross-project sessions share `~/.claude/projects/<home-slug>/memory/`.)*
 3. **Model-Scoped Causal & Attention Hook (`PreInvocation`):**
    - **Non-target models (e.g., Carbon):** returns `{}` immediately—zero Mode Arbiter tokens injected, keeping the lead model's reasoning environment clean.
    - **Target models (default: `neon`):** injects the self-contained `mode_arbiter_neon.md` causal/attention scaffolding once per conversation (and cleanly activates or deactivates across mid-session model switches).
@@ -90,7 +90,14 @@ By default, Mode Arbiter activates when the model name contains `neon` and injec
   ],
   "instruction_file": "mode_arbiter_neon.md",
   "reminder_interval": 0,
-  "reminder_text": "[Mode Arbiter Reminder] Anchor on causal structure rather than lexical association..."
+  "reminder_text": "[Mode Arbiter Reminder] Anchor on causal structure rather than lexical association...",
+  "repo_memory": {
+    "enabled": true,
+    "mode": "auto",
+    "skip_home": false,
+    "max_memory_lines": 120,
+    "max_handoff_lines": 60
+  }
 }
 ```
 

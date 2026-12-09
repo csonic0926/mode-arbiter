@@ -8,7 +8,7 @@
   "repo_memory": {
     "enabled": true,
     "mode": "auto",
-    "skip_home": true,
+    "skip_home": false,
     "max_memory_lines": 120,
     "max_handoff_lines": 60
   }
