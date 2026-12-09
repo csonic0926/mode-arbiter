@@ -43,9 +43,10 @@ cd mode-arbiter
 
 Static global rules (`~/.gemini/GEMINI.md`) load on **every** model, whereas lifecycle hooks inspect `modelName`, `cwd`, and tool events dynamically. The `--agy` installer combines three complementary layers:
 
-1. **Global Orchestration & Context-Isolation Policy (`~/.gemini/GEMINI.md`, managed marker block):**
+1. **Global Orchestration, Thin Control-Plane Gate & Context-Isolation Policy (`~/.gemini/GEMINI.md`, managed marker block):**
    - Overrides the built-in *"Default to `inherit`"* subagent restriction across `invoke_subagent` and `run_workflow` (`agent(..., model=...)`).
-   - Calibrates model tier (`flash_lite` / `flash` / `pro` / `inherit`) and reasoning `effort` across the full spectrum—enforcing a **mandatory context-isolation gate** so cross-repo searches, >4-file open-ended discovery, and bulky render/QA loops are delegated to `flash` / `flash_lite` subagents instead of bloating the primary session.
+   - Calibrates model tier (`flash_lite` / `flash` / `pro` / `inherit`) and reasoning `effort` across the full spectrum—enforcing a **mandatory context-isolation & Carbon thin control-plane gate**: external/sibling repos, >4-file discovery, render/QA loops, **and any Carbon/`pro` edit task requiring `>2` tool rounds or `>15` lines changed (even in a single file)** must be delegated to Neon (`Model="flash"`).
+   - Recommends running the primary control plane on **`Carbon (Medium)`** paired with a **resident warm Neon worker** (`invoke_subagent(TypeName="self", Model="flash", ...)` reused across turns via `send_message(Recipient=<conversationId>, ...)`) or **`run_workflow` Neon pipelines** (`agent(..., model="flash")` with `pipeline`/`parallel`) for multi-stage work.
    - *(Pass `./install.sh --agy --no-orchestration` to skip modifying `~/.gemini/GEMINI.md`.)*
 2. **Cross-Session Per-Repo Memory & `/new` Handoff Hook (`PreInvocation` + `PostToolUse` + `Stop`):**
    - Designed so you can confidently run **`/new` on every task** without losing repo knowledge or polluted `git status`:
@@ -54,9 +55,13 @@ Static global rules (`~/.gemini/GEMINI.md`) load on **every** model, whereas lif
      - **Zero-Token `Stop` Hook Safety Net (`LAST_SESSION.md`)**: Automatically captures branch, HEAD commit, dirty files, and the last user request + assistant outcome on turn completion (`0` LLM tokens), preserving continuity even if you hit `/new` immediately after a Q&A turn.
      - **Zero Permission Popups (`<artifactDir>/scratch/repo-memory/` mirror)**: Mirrors repo memory into each session's sandboxed `scratch/repo-memory/` directory and syncs edits back via `PostToolUse` / `Stop`—no `BypassSandbox` or out-of-workspace prompts needed.
    - *(Pass `./install.sh --agy --no-memory` to disable repo memory, `--memory-mode claude|standalone` to pin storage location, or `--skip-home` / `--no-skip-home` to exclude or include `$HOME`-rooted sessions — `$HOME` is included by default so personal cross-project sessions share `~/.claude/projects/<home-slug>/memory/`.)*
-3. **Model-Scoped Causal & Attention Hook (`PreInvocation`):**
-   - **Non-target models (e.g., Carbon):** returns `{}` immediately—zero Mode Arbiter tokens injected, keeping the lead model's reasoning environment clean.
-   - **Target models (default: `neon`):** injects the self-contained `mode_arbiter_neon.md` causal/attention scaffolding once per conversation (and cleanly activates or deactivates across mid-session model switches).
+3. **Model-Scoped Multi-Route Causal & Carbon Stability Hook (`PreInvocation`):**
+   - **Neon / `flash` route (`["neon", "flash"]` -> `mode_arbiter_neon.md`):** injects the self-contained `mode_arbiter_neon.md` causal/attention scaffolding once per session. Pattern `"flash"` matches `flash` / `gemini-*-flash` accurately while **never matching `flash_lite` / `flash-lite`** (which stay at `{}` zero injection). Structured `run_workflow` `finish` JSON outputs omit the 3-line mode header to keep schema validation intact.
+   - **Carbon / `pro` Thin Control-Plane route (`["carbon", "pro"]` -> `mode_arbiter_carbon.md`, primary conversations only):** injects a concise thin control-plane directive (zero `HSFRM/HDPRM/COLLAB` header) keeping Carbon on `<=2` inline probes/turn and steering execution to warm Neon subagents or `run_workflow`.
+   - **Cross-`/new` Model Persistence:** persists the primary session's resolved model per `app_data_dir` (isolated across `antigravity-cli`, `antigravity-cli-alt`, etc.) with `<app_data_dir>/settings.json` fallback so `/new` sessions starting with `modelName: "auto"` retain the active route immediately (and delegated subagents never overwrite the primary model cache).
+   - **Carbon Anti-Disconnect Guard (`carbon_guard`, primary conversations only):**
+     - **Mid-turn inline loop brake:** injects a one-shot soft brake at `invocationNum == 3` and a final hard brake at `invocationNum == 6` (never spamming intermediate steps or subagents) to prevent long inline tool loops from triggering `language_server` streaming RPC disconnects.
+     - **Long-trajectory step checkpoints:** emits a bucketed checkpoint at step `35, 50, 65, ...` (new turns only) with a concise TUI `user_markdown` banner and a reminder for Carbon to sync `HANDOFF.md` before `/new` or `/compact`.
 
 ### Installed files (`--agy`)
 
@@ -64,20 +69,21 @@ Static global rules (`~/.gemini/GEMINI.md`) load on **every** model, whereas lif
 ~/.gemini/GEMINI.md                                  # Managed orchestration & memory block (preserves your other rules)
 ~/.gemini/config/hooks.json                          # Merged 'mode-arbiter' key (backs up existing hooks.json)
 ~/.gemini/config/mode-arbiter/mode_arbiter_neon.md
+~/.gemini/config/mode-arbiter/mode_arbiter_carbon.md
 ~/.gemini/config/mode-arbiter/mode_arbiter_hook.py
 ~/.gemini/config/mode-arbiter/repo_memory_hook.py
 ~/.gemini/config/mode-arbiter/config.json
 ```
 
-### Customizing target models & periodic reminders (`agy`)
+### Customizing routes, `carbon_guard`, & periodic reminders (`agy`)
 
-By default, Mode Arbiter activates when the model name contains `neon` and injects once per session (`reminder_interval = 0`). You can tune this at install time or by editing `~/.gemini/config/mode-arbiter/config.json`:
+By default, `config.json` enables dual routes (Neon/`flash` + primary-only Carbon/`pro`) and `carbon_guard`, with `reminder_interval = 0`. You can tune this at install time or by editing `~/.gemini/config/mode-arbiter/config.json`:
 
 ```bash
-# Target multiple model families (or use '*' for all models)
+# Override Neon route model patterns (or use '*' for all models)
 ./install.sh --agy --models neon flash
 
-# Inject a short 1-line causal reminder every 4 user turns to test long-session retention
+# Inject a short 1-line causal reminder every 4 user turns on Neon sessions
 ./install.sh --agy --reminder-interval 4
 ```
 
@@ -85,10 +91,24 @@ By default, Mode Arbiter activates when the model name contains `neon` and injec
 
 ```json
 {
-  "target_models": [
-    "neon"
+  "routes": [
+    {
+      "models": ["neon", "flash"],
+      "instruction_file": "mode_arbiter_neon.md"
+    },
+    {
+      "models": ["carbon", "pro"],
+      "instruction_file": "mode_arbiter_carbon.md",
+      "primary_only": true
+    }
   ],
-  "instruction_file": "mode_arbiter_neon.md",
+  "carbon_guard": {
+    "enabled": true,
+    "max_inline_invocations": 3,
+    "hard_inline_invocations": 6,
+    "step_warn_threshold": 35,
+    "step_warn_interval": 15
+  },
   "reminder_interval": 0,
   "reminder_text": "[Mode Arbiter Reminder] Anchor on causal structure rather than lexical association...",
   "repo_memory": {

@@ -97,6 +97,7 @@ DUET:
   COLLAB: <delivery|duet>
 - In `HYBRID`, mark the leading mode `dominant` and the checking mode `guardrail`.
 - In single-mode turns, mark the active mode `dominant` and the other `no trigger` (or `guardrail` if it materially constrained the answer).
+- Exception (`run_workflow` structured `finish`): when executing as a `run_workflow` agent calling `finish` to return a strict JSON schema (e.g., boolean, array, object, or any non-free-text schema), omit the 3-line `HSFRM / HDPRM / COLLAB` header from schema field values so schema validation is never broken; normal user-facing conversation and free-text replies remain unchanged.
 </visible_mode_header>
 
 <operator_triggers>

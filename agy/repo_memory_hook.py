@@ -47,6 +47,11 @@ LAST_SESSION_NAME = "LAST_SESSION.md"
 MEMORY_INDEX_NAME = "MEMORY.md"
 
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+INTERACTIVE_ENVELOPE_RE = re.compile(
+    r"^\s*(?:<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>\s*)*"
+    r"(?:<USER_REQUEST>.*?</USER_REQUEST>|<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>)",
+    re.DOTALL,
+)
 META_TAG_RE = re.compile(
     r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</\1>", re.DOTALL
 )
@@ -277,8 +282,13 @@ def push_mirror_to_canonical(
     return synced
 
 
+def _has_interactive_user_envelope(text: str) -> bool:
+    """Return True only when text starts with a real agy interactive user envelope."""
+    return bool(text and INTERACTIVE_ENVELOPE_RE.match(text))
+
+
 def is_primary_user_conversation(payload: dict[str, Any]) -> bool:
-    """Return True for user-facing conversations, False for delegated subagent runs."""
+    """Return True for interactive user sessions; False for subagents & run_workflow children."""
     tpath_raw = str(payload.get("transcriptPath") or "").strip()
     if tpath_raw:
         tpath = Path(tpath_raw)
@@ -293,10 +303,10 @@ def is_primary_user_conversation(payload: dict[str, Any]) -> bool:
                             continue
                         obj = json.loads(line)
                         src = str(obj.get("source") or "")
+                        content = str(obj.get("content") or "")
                         if src == "USER_EXPLICIT":
-                            return True
-                        if idx == 0 and src == "SYSTEM":
-                            content = str(obj.get("content") or "")
+                            return _has_interactive_user_envelope(content)
+                        if src == "SYSTEM":
                             if "[Message]" in content and "sender=" in content:
                                 return False
             except Exception:
@@ -305,9 +315,9 @@ def is_primary_user_conversation(payload: dict[str, Any]) -> bool:
     last_input = str(payload.get("lastUserInput") or "").strip()
     if not last_input:
         return False
-    if "[Message]" in last_input and "sender=" in last_input and "<USER_REQUEST>" not in last_input:
+    if "[Message]" in last_input and "sender=" in last_input and not _has_interactive_user_envelope(last_input):
         return False
-    return True
+    return _has_interactive_user_envelope(last_input)
 
 
 def git_quick_summary(repo_root: Path) -> str:

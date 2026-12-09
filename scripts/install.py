@@ -221,6 +221,10 @@ def install_agy(
         target_dir / "mode_arbiter_neon.md",
     )
     copy_file(
+        ROOT / "agy" / "mode_arbiter_carbon.md",
+        target_dir / "mode_arbiter_carbon.md",
+    )
+    copy_file(
         ROOT / "agy" / "mode_arbiter_hook.py",
         target_dir / "mode_arbiter_hook.py",
         executable=True,
@@ -231,11 +235,14 @@ def install_agy(
         executable=True,
     )
 
-    # Merge config.json (including nested repo_memory defaults) so existing user tweaks
-    # survive `git pull && ./install.sh --agy` unless explicitly overridden via CLI flags.
+    # Merge config.json (including nested carbon_guard & repo_memory defaults) so existing
+    # user tweaks survive `git pull && ./install.sh --agy`, while legacy default configs
+    # (`target_models: ["neon"]` without `routes`) upgrade smoothly to dual Neon+Carbon routes.
     template_cfg: dict[str, Any] = json.loads(
         (ROOT / "agy" / "config.json").read_text(encoding="utf-8")
     )
+    default_routes = list(template_cfg.get("routes") or [])
+    default_guard_cfg = dict(template_cfg.get("carbon_guard") or {})
     default_mem_cfg = dict(template_cfg.get("repo_memory") or {})
 
     dst_cfg_path = target_dir / "config.json"
@@ -243,8 +250,31 @@ def install_agy(
         try:
             existing_cfg = json.loads(dst_cfg_path.read_text(encoding="utf-8"))
             if isinstance(existing_cfg, dict):
+                has_routes = isinstance(existing_cfg.get("routes"), list)
+                is_legacy_default = (
+                    not has_routes
+                    and existing_cfg.get("target_models") == ["neon"]
+                    and existing_cfg.get("instruction_file", "mode_arbiter_neon.md")
+                    == "mode_arbiter_neon.md"
+                )
+                existing_guard = existing_cfg.get("carbon_guard")
                 existing_mem = existing_cfg.get("repo_memory")
+
                 template_cfg.update(existing_cfg)
+
+                if is_legacy_default:
+                    template_cfg.pop("target_models", None)
+                    template_cfg.pop("instruction_file", None)
+                    template_cfg["routes"] = default_routes
+                elif not has_routes and "target_models" in existing_cfg:
+                    # Preserve custom non-default legacy target_models configurations.
+                    template_cfg.pop("routes", None)
+
+                merged_guard = dict(default_guard_cfg)
+                if isinstance(existing_guard, dict):
+                    merged_guard.update(existing_guard)
+                template_cfg["carbon_guard"] = merged_guard
+
                 merged_mem = dict(default_mem_cfg)
                 if isinstance(existing_mem, dict):
                     merged_mem.update(existing_mem)
@@ -253,9 +283,28 @@ def install_agy(
             pass
 
     if models is not None:
-        template_cfg["target_models"] = models
+        if any(m.lower() in ("*", "all") for m in models):
+            template_cfg.pop("routes", None)
+            template_cfg["target_models"] = models
+            template_cfg["instruction_file"] = "mode_arbiter_neon.md"
+        elif isinstance(template_cfg.get("routes"), list):
+            updated_neon = False
+            for route in template_cfg["routes"]:
+                if isinstance(route, dict) and route.get("instruction_file") == "mode_arbiter_neon.md":
+                    route["models"] = models
+                    updated_neon = True
+                    break
+            if not updated_neon:
+                template_cfg["routes"].insert(
+                    0, {"models": models, "instruction_file": "mode_arbiter_neon.md"}
+                )
+        else:
+            template_cfg["target_models"] = models
     if reminder_interval is not None:
         template_cfg["reminder_interval"] = max(0, reminder_interval)
+
+    guard_cfg = dict(template_cfg.get("carbon_guard") or default_guard_cfg)
+    template_cfg["carbon_guard"] = guard_cfg
 
     mem_cfg = dict(template_cfg.get("repo_memory") or default_mem_cfg)
     if enable_memory is not None:
@@ -270,9 +319,15 @@ def install_agy(
         json.dumps(template_cfg, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+    routing_summary = (
+        f"routes={[r.get('models') for r in template_cfg['routes'] if isinstance(r, dict)]}"
+        if isinstance(template_cfg.get("routes"), list)
+        else f"target_models={template_cfg.get('target_models')}"
+    )
     print(
         f"wrote {dst_cfg_path} "
-        f"(target_models={template_cfg.get('target_models')}, "
+        f"({routing_summary}, "
+        f"carbon_guard={guard_cfg.get('enabled')}, "
         f"reminder_interval={template_cfg.get('reminder_interval')}, "
         f"repo_memory={mem_cfg.get('enabled')}/{mem_cfg.get('mode')}, "
         f"skip_home={mem_cfg.get('skip_home')})"
