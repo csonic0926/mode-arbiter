@@ -495,7 +495,7 @@ def handle_pre_invocation(payload: dict[str, Any], mem_cfg: dict[str, Any]) -> d
     repo_root = resolve_repo_root(payload)
     if repo_root is None:
         return {}
-    if mem_cfg.get("skip_home", True) and repo_root.resolve() == home_dir():
+    if mem_cfg.get("skip_home", False) and repo_root.resolve() == home_dir():
         return {}
 
     durable_dir, handoff_dir = resolve_storage_dirs(repo_root)
@@ -635,7 +635,7 @@ def handle_stop(payload: dict[str, Any], mem_cfg: dict[str, Any]) -> dict[str, A
     repo_root = resolve_repo_root(payload)
     if repo_root is None:
         return {"decision": "stop"}
-    if mem_cfg.get("skip_home", True) and repo_root.resolve() == home_dir():
+    if mem_cfg.get("skip_home", False) and repo_root.resolve() == home_dir():
         return {"decision": "stop"}
 
     durable_dir, handoff_dir = resolve_storage_dirs(repo_root)

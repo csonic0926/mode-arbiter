@@ -355,6 +355,48 @@ def test_cross_new_model_persistence_and_app_data_isolation() -> None:
         assert len(res_newer_settings.get("injectSteps") or []) == 1
         assert "<carbon_thin_control_plane>" in res_newer_settings["injectSteps"][0]["systemMessage"]["systemMessage"]
 
+        # Unrelated UI settings like {"ui": {"name": "carbon-dark"}} must NOT match Carbon!
+        app_ui_noise = tmp_home / ".gemini" / "antigravity-cli-ui-noise"
+        app_ui_noise.mkdir(parents=True, exist_ok=True)
+        (app_ui_noise / "settings.json").write_text(
+            json.dumps({"ui": {"name": "carbon-dark"}}),
+            encoding="utf-8",
+        )
+        res_ui_noise = run_hook(
+            hook,
+            {
+                "conversationId": "conv-ui-noise-1",
+                "modelName": "auto",
+                "invocationNum": 0,
+                "initialNumSteps": 0,
+                "artifactDirectoryPath": str(app_ui_noise / "brain" / "conv-ui-noise-1"),
+                "lastUserInput": "<USER_REQUEST>Should ignore UI theme name</USER_REQUEST>",
+            },
+            tmp_home,
+        )
+        assert res_ui_noise == {}, (
+            f"Unrelated ui.name='carbon-dark' must not match Carbon, got {res_ui_noise}"
+        )
+        # Nested modelSelection.name SHOULD still match
+        (app_ui_noise / "settings.json").write_text(
+            json.dumps({"ui": {"name": "default"}, "modelSelection": {"name": "Gemini 4 Carbon (Medium)"}}),
+            encoding="utf-8",
+        )
+        res_nested_model = run_hook(
+            hook,
+            {
+                "conversationId": "conv-ui-noise-2",
+                "modelName": "auto",
+                "invocationNum": 0,
+                "initialNumSteps": 0,
+                "artifactDirectoryPath": str(app_ui_noise / "brain" / "conv-ui-noise-2"),
+                "lastUserInput": "<USER_REQUEST>Nested modelSelection.name</USER_REQUEST>",
+            },
+            tmp_home,
+        )
+        assert len(res_nested_model.get("injectSteps") or []) == 1
+        assert "<carbon_thin_control_plane>" in res_nested_model["injectSteps"][0]["systemMessage"]["systemMessage"]
+
 
 def test_carbon_inline_loop_brake_and_subagent_exemption() -> None:
     with tempfile.TemporaryDirectory() as td:
@@ -591,7 +633,7 @@ def test_installer_legacy_upgrade_and_fail_open() -> None:
         cfg_dir = tmp_home / ".gemini" / "config" / "mode-arbiter"
         cfg_dir.mkdir(parents=True, exist_ok=True)
         # Seed legacy config.json
-        (cfg_dir / "config.json").write_text(
+        legacy_cfg_text = (
             json.dumps(
                 {
                     "target_models": ["neon"],
@@ -605,30 +647,163 @@ def test_installer_legacy_upgrade_and_fail_open() -> None:
                 },
                 indent=2,
             )
-            + "\n",
-            encoding="utf-8",
+            + "\n"
+        )
+        (cfg_dir / "config.json").write_text(legacy_cfg_text, encoding="utf-8")
+
+        # 1. Upgrade from legacy config -> canonical agy/config.json + backup + migration warning
+        proc1 = subprocess.run(
+            [sys.executable, str(INSTALLER), "--agy", "--home", str(tmp_home)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        combined1 = proc1.stdout + proc1.stderr
+        assert "not migrated" in combined1 and "~/.gemini/repo-memory" in combined1, (
+            f"Expected repo_memory.mode migration notice, got: {combined1}"
         )
 
-        hook = install_into_temp_home(tmp_home)
+        hook = cfg_dir / "mode_arbiter_hook.py"
         assert (cfg_dir / "mode_arbiter_carbon.md").is_file()
         assert (cfg_dir / "mode_arbiter_neon.md").is_file()
         assert bool(hook.stat().st_mode & stat.S_IXUSR), "Hook must be executable"
 
-        upgraded = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
-        assert "target_models" not in upgraded, "Legacy default target_models should upgrade to routes"
-        assert isinstance(upgraded.get("routes"), list) and len(upgraded["routes"]) == 2
-        assert upgraded["routes"][0]["models"] == ["neon", "flash"]
-        assert upgraded["routes"][1]["models"] == ["carbon", "pro"]
-        assert upgraded["carbon_guard"]["enabled"] is True
-        assert upgraded["carbon_guard"]["max_inline_invocations"] == 3
-        assert upgraded["reminder_interval"] == 4
-        assert upgraded["repo_memory"]["skip_home"] is False
-        assert upgraded["repo_memory"]["max_memory_lines"] == 120
-        assert "mode" not in upgraded["repo_memory"]
+        canonical_cfg = (ROOT / "agy" / "config.json").read_text(encoding="utf-8")
+        assert (cfg_dir / "config.json").read_text(encoding="utf-8") == canonical_cfg
 
-        # Fail-open on malformed JSON stdin
-        bad = run_hook(hook, "{not valid json", tmp_home)
+        backups1 = sorted(cfg_dir.glob("config.json.bak-*"))
+        assert len(backups1) == 1, f"Expected 1 config.json backup on upgrade, got {backups1}"
+        assert backups1[0].read_text(encoding="utf-8") == legacy_cfg_text
+
+        # 2. Re-running --agy with identical content must be idempotent (zero new .bak-* files)
+        all_baks_before = sorted((tmp_home / ".gemini").rglob("*.bak-*"))
+        subprocess.run(
+            [sys.executable, str(INSTALLER), "--agy", "--home", str(tmp_home)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        all_baks_after = sorted((tmp_home / ".gemini").rglob("*.bak-*"))
+        assert all_baks_after == all_baks_before, (
+            f"Idempotent reinstall must not create extra backups: {all_baks_after}"
+        )
+
+        # 3. Removed customization flags must fail with exit code 2 without mutating --home
+        fresh_home = tmp_home / "untouched-home"
+        fresh_home.mkdir()
+        for removed_flags in (
+            ["--agy", "--no-memory"],
+            ["--agy", "--no-orchestration"],
+            ["--agy", "--models", "neon"],
+            ["--agy", "--reminder-interval", "4"],
+            ["--agy", "--skip-home"],
+        ):
+            bad_cli = subprocess.run(
+                [sys.executable, str(INSTALLER), "--home", str(fresh_home), *removed_flags],
+                capture_output=True,
+                text=True,
+            )
+            assert bad_cli.returncode == 2, (
+                f"Expected exit code 2 for {removed_flags}, got {bad_cli.returncode}"
+            )
+        assert not (fresh_home / ".gemini").exists(), (
+            f"Rejected CLI flags must not create ~/.gemini under {fresh_home}"
+        )
+
+        # 4. Legacy target_models-only config in mode_arbiter_hook.py must fail open cleanly
+        (cfg_dir / "config.json").write_text(
+            json.dumps({"target_models": ["neon"], "instruction_file": "mode_arbiter_neon.md"})
+            + "\n",
+            encoding="utf-8",
+        )
+        legacy_hook_res = run_hook(
+            hook,
+            {
+                "conversationId": "conv-legacy-target-models",
+                "modelName": "flash",
+                "invocationNum": 0,
+                "initialNumSteps": 0,
+                "artifactDirectoryPath": str(tmp_home / ".gemini" / "antigravity-cli" / "brain" / "conv-legacy"),
+                "lastUserInput": "<USER_REQUEST>hello</USER_REQUEST>",
+            },
+            tmp_home,
+        )
+        assert legacy_hook_res == {}, (
+            f"Expected legacy target_models-only config to fail open {{}}, got {legacy_hook_res}"
+        )
+
+        # 5. Uninstall preserves .bak-* files while removing managed files cleanly
+        subprocess.run(
+            [sys.executable, str(INSTALLER), "--agy", "--uninstall", "--home", str(tmp_home)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert not (cfg_dir / "config.json").exists()
+        assert not hook.exists()
+        assert backups1[0].exists(), "Uninstall must preserve existing .bak-* backups"
+
+        # Restore canonical config in an isolated clean home: run BOTH hooks, check zero initial backups,
+        # check fail-open, and verify uninstall completely removes mode-arbiter dir AND fresh GEMINI.md
+        clean_home = tmp_home / "clean-fail-open"
+        clean_home.mkdir()
+        clean_hook = install_into_temp_home(clean_home)
+        assert list((clean_home / ".gemini").rglob("*.bak-*")) == [], (
+            "Fresh install must create zero .bak-* files"
+        )
+        clean_mem_hook = clean_hook.with_name("repo_memory_hook.py")
+        clean_art = clean_home / ".gemini" / "antigravity-cli" / "brain" / "conv-clean"
+        run_hook(
+            clean_hook,
+            {
+                "conversationId": "conv-clean",
+                "modelName": "flash",
+                "invocationNum": 0,
+                "initialNumSteps": 0,
+                "artifactDirectoryPath": str(clean_art),
+                "lastUserInput": "<USER_REQUEST>Run mode hook</USER_REQUEST>",
+            },
+            clean_home,
+        )
+        run_hook(
+            clean_mem_hook,
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-clean",
+                "cwd": str(ROOT),
+                "invocationNum": 0,
+                "artifactDirectoryPath": str(clean_art),
+                "lastUserInput": "<USER_REQUEST>Run memory hook</USER_REQUEST>",
+            },
+            clean_home,
+        )
+        bad = run_hook(clean_hook, "{not valid json", clean_home)
         assert bad == {}, f"Expected fail-open {{}}, got {bad}"
+        subprocess.run(
+            [sys.executable, str(INSTALLER), "--agy", "--uninstall", "--home", str(clean_home)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert not (clean_home / ".gemini" / "config" / "mode-arbiter").exists(), (
+            "Uninstall after running both hooks must remove mode-arbiter directory"
+        )
+        assert not (clean_home / ".gemini" / "GEMINI.md").exists(), (
+            "Uninstall must remove fresh-created GEMINI.md rather than leaving a 0-byte file"
+        )
+
+        # Verify GEMINI.md preserves unrelated user content layout when removing marked block
+        custom_home = tmp_home / "custom-gemini-md"
+        (custom_home / ".gemini").mkdir(parents=True)
+        (custom_home / ".gemini" / "GEMINI.md").write_text("  # Existing Rule\n", encoding="utf-8")
+        install_into_temp_home(custom_home)
+        subprocess.run(
+            [sys.executable, str(INSTALLER), "--agy", "--uninstall", "--home", str(custom_home)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert (custom_home / ".gemini" / "GEMINI.md").read_text(encoding="utf-8") == "  # Existing Rule\n"
 
 
 def main() -> None:

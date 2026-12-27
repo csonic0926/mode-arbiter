@@ -47,13 +47,11 @@ def timestamp() -> str:
     return _dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 
 
-def copy_file(src: Path, dst: Path, executable: bool = False) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dst)
-    if executable:
-        mode = dst.stat().st_mode
-        dst.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    print(f"installed {dst}")
+def ensure_executable(path: Path) -> None:
+    mode = path.stat().st_mode
+    needed = mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+    if mode != needed:
+        path.chmod(needed)
 
 
 def backup_file(path: Path) -> Path:
@@ -257,18 +255,6 @@ def agy_paths(home: Path) -> tuple[Path, Path, Path, Path]:
     )
 
 
-def parse_models_arg(raw_models: list[str] | None) -> list[str] | None:
-    if not raw_models:
-        return None
-    models: list[str] = []
-    for item in raw_models:
-        for part in item.split(","):
-            cleaned = part.strip()
-            if cleaned:
-                models.append(cleaned)
-    return models or None
-
-
 def install_agy_orchestration_policy(gemini_md_path: Path) -> None:
     policy_body = (ROOT / "agy" / "orchestration_policy.md").read_text(encoding="utf-8").strip()
     managed_block = f"{ORCH_BEGIN}\n{policy_body}\n{ORCH_END}\n"
@@ -303,6 +289,24 @@ def install_agy_orchestration_policy(gemini_md_path: Path) -> None:
     print(f"appended orchestration policy block to {gemini_md_path}")
 
 
+def _remove_orch_block(existing: str) -> str:
+    match = ORCH_BLOCK_RE.search(existing)
+    if not match:
+        return existing
+    before = existing[:match.start()]
+    after = existing[match.end():]
+    if not before.strip() and not after.strip():
+        return ""
+    if not before.strip():
+        return after.lstrip("\n")
+    if not after.strip():
+        return before.rstrip("\n") + "\n"
+    sep = "\n" if (before.endswith("\n") or after.startswith("\n")) else ""
+    if before.endswith("\n\n") or after.startswith("\n"):
+        sep = "\n\n"
+    return before.rstrip("\n") + sep + after.lstrip("\n")
+
+
 def uninstall_agy_orchestration_policy(gemini_md_path: Path) -> None:
     if not gemini_md_path.exists():
         return
@@ -313,149 +317,62 @@ def uninstall_agy_orchestration_policy(gemini_md_path: Path) -> None:
     policy_body = (ROOT / "agy" / "orchestration_policy.md").read_text(encoding="utf-8").strip()
     if ORCH_BLOCK_RE.search(existing):
         backup_file(gemini_md_path)
-        cleaned = ORCH_BLOCK_RE.sub("", existing).strip()
-        gemini_md_path.write_text((cleaned + "\n") if cleaned else "", encoding="utf-8")
-        print(f"removed orchestration policy block from {gemini_md_path}")
+        updated = _remove_orch_block(existing)
+        if not updated.strip():
+            gemini_md_path.unlink()
+            print(f"removed {gemini_md_path}")
+        else:
+            gemini_md_path.write_text(updated, encoding="utf-8")
+            print(f"removed orchestration policy block from {gemini_md_path}")
     elif existing.strip() == policy_body:
         backup_file(gemini_md_path)
-        gemini_md_path.write_text("", encoding="utf-8")
-        print(f"cleared orchestration policy from {gemini_md_path}")
+        gemini_md_path.unlink()
+        print(f"removed {gemini_md_path}")
 
 
-def install_agy(
-    home: Path,
-    models: list[str] | None = None,
-    reminder_interval: int | None = None,
-    include_orchestration: bool = True,
-    enable_memory: bool | None = None,
-    skip_home: bool | None = None,
-) -> None:
+def install_agy(home: Path) -> None:
     gemini_config, target_dir, hooks_path, gemini_md_path = agy_paths(home)
     gemini_config.mkdir(parents=True, exist_ok=True)
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    copy_file(
-        ROOT / "agy" / "mode_arbiter_neon.md",
-        target_dir / "mode_arbiter_neon.md",
+    managed_files = (
+        ("mode_arbiter_neon.md", False),
+        ("mode_arbiter_carbon.md", False),
+        ("mode_arbiter_hook.py", True),
+        ("repo_memory_hook.py", True),
     )
-    copy_file(
-        ROOT / "agy" / "mode_arbiter_carbon.md",
-        target_dir / "mode_arbiter_carbon.md",
-    )
-    copy_file(
-        ROOT / "agy" / "mode_arbiter_hook.py",
-        target_dir / "mode_arbiter_hook.py",
-        executable=True,
-    )
-    copy_file(
-        ROOT / "agy" / "repo_memory_hook.py",
-        target_dir / "repo_memory_hook.py",
-        executable=True,
-    )
-
-    # Merge config.json (including nested carbon_guard & repo_memory defaults) so existing
-    # user tweaks survive `git pull && ./install.sh --agy`, while legacy default configs
-    # (`target_models: ["neon"]` without `routes`) upgrade smoothly to dual Neon+Carbon routes.
-    template_cfg: dict[str, Any] = json.loads(
-        (ROOT / "agy" / "config.json").read_text(encoding="utf-8")
-    )
-    default_routes = list(template_cfg.get("routes") or [])
-    default_guard_cfg = dict(template_cfg.get("carbon_guard") or {})
-    default_mem_cfg = dict(template_cfg.get("repo_memory") or {})
+    for filename, executable in managed_files:
+        dst = target_dir / filename
+        if dst.is_symlink():
+            dst.unlink()
+        update_text(dst, (ROOT / "agy" / filename).read_text(encoding="utf-8"))
+        if executable:
+            ensure_executable(dst)
 
     dst_cfg_path = target_dir / "config.json"
+    if dst_cfg_path.is_symlink():
+        dst_cfg_path.unlink()
     if dst_cfg_path.exists():
         try:
             existing_cfg = json.loads(dst_cfg_path.read_text(encoding="utf-8"))
-            if isinstance(existing_cfg, dict):
-                has_routes = isinstance(existing_cfg.get("routes"), list)
-                is_legacy_default = (
-                    not has_routes
-                    and existing_cfg.get("target_models") == ["neon"]
-                    and existing_cfg.get("instruction_file", "mode_arbiter_neon.md")
-                    == "mode_arbiter_neon.md"
-                )
-                existing_guard = existing_cfg.get("carbon_guard")
-                existing_mem = existing_cfg.get("repo_memory")
-
-                template_cfg.update(existing_cfg)
-
-                if is_legacy_default:
-                    template_cfg.pop("target_models", None)
-                    template_cfg.pop("instruction_file", None)
-                    template_cfg["routes"] = default_routes
-                elif not has_routes and "target_models" in existing_cfg:
-                    # Preserve custom non-default legacy target_models configurations.
-                    template_cfg.pop("routes", None)
-
-                merged_guard = dict(default_guard_cfg)
-                if isinstance(existing_guard, dict):
-                    merged_guard.update(existing_guard)
-                template_cfg["carbon_guard"] = merged_guard
-
-                merged_mem = dict(default_mem_cfg)
-                if isinstance(existing_mem, dict):
-                    merged_mem.update(existing_mem)
-                template_cfg["repo_memory"] = merged_mem
         except Exception:
-            pass
+            existing_cfg = None
+        if isinstance(existing_cfg, dict):
+            existing_mem = existing_cfg.get("repo_memory")
+            if isinstance(existing_mem, dict):
+                old_mode = existing_mem.get("mode")
+                if old_mode and old_mode != "standalone":
+                    print(
+                        "Repo memory now uses ~/.gemini/repo-memory only. "
+                        "Notes elsewhere are not migrated; see README."
+                    )
 
-    if models is not None:
-        if any(m.lower() in ("*", "all") for m in models):
-            template_cfg.pop("routes", None)
-            template_cfg["target_models"] = models
-            template_cfg["instruction_file"] = "mode_arbiter_neon.md"
-        elif isinstance(template_cfg.get("routes"), list):
-            updated_neon = False
-            for route in template_cfg["routes"]:
-                if isinstance(route, dict) and route.get("instruction_file") == "mode_arbiter_neon.md":
-                    route["models"] = models
-                    updated_neon = True
-                    break
-            if not updated_neon:
-                template_cfg["routes"].insert(
-                    0, {"models": models, "instruction_file": "mode_arbiter_neon.md"}
-                )
-        else:
-            template_cfg["target_models"] = models
-    if reminder_interval is not None:
-        template_cfg["reminder_interval"] = max(0, reminder_interval)
-
-    guard_cfg = dict(template_cfg.get("carbon_guard") or default_guard_cfg)
-    template_cfg["carbon_guard"] = guard_cfg
-
-    mem_cfg = dict(template_cfg.get("repo_memory") or default_mem_cfg)
-    old_mode = mem_cfg.pop("mode", None)
-    if old_mode and old_mode != "standalone":
-        print("Repo memory now uses ~/.gemini/repo-memory only. Notes elsewhere are not migrated; see README.")
-    if enable_memory is not None:
-        mem_cfg["enabled"] = enable_memory
-    if skip_home is not None:
-        mem_cfg["skip_home"] = skip_home
-    template_cfg["repo_memory"] = mem_cfg
-
-    dst_cfg_path.write_text(
-        json.dumps(template_cfg, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    routing_summary = (
-        f"routes={[r.get('models') for r in template_cfg['routes'] if isinstance(r, dict)]}"
-        if isinstance(template_cfg.get("routes"), list)
-        else f"target_models={template_cfg.get('target_models')}"
-    )
-    print(
-        f"wrote {dst_cfg_path} "
-        f"({routing_summary}, "
-        f"carbon_guard={guard_cfg.get('enabled')}, "
-        f"reminder_interval={template_cfg.get('reminder_interval')}, "
-        f"repo_memory={mem_cfg.get('enabled')}, "
-        f"skip_home={mem_cfg.get('skip_home')})"
-    )
+    canonical_cfg = (ROOT / "agy" / "config.json").read_text(encoding="utf-8")
+    update_text(dst_cfg_path, canonical_cfg)
 
     # Non-destructively merge into ~/.gemini/config/hooks.json
     hooks_data: dict[str, Any] = {}
     if hooks_path.exists():
-        backup_file(hooks_path)
         raw_hooks = hooks_path.read_text(encoding="utf-8").strip()
         if raw_hooks:
             parsed = json.loads(raw_hooks)
@@ -463,27 +380,21 @@ def install_agy(
                 raise ValueError(f"{hooks_path} must contain a top-level JSON object.")
             hooks_data = parsed
 
-    pre_handlers: list[dict[str, Any]] = [
-        {
-            "type": "command",
-            "command": AGY_HOOK_COMMAND,
-            "timeout": 10,
-        }
-    ]
-    hook_entry: dict[str, Any] = {
+    hooks_data[AGY_HOOK_KEY] = {
         "enabled": True,
-        "PreInvocation": pre_handlers,
-    }
-
-    if mem_cfg.get("enabled", True):
-        pre_handlers.append(
+        "PreInvocation": [
+            {
+                "type": "command",
+                "command": AGY_HOOK_COMMAND,
+                "timeout": 10,
+            },
             {
                 "type": "command",
                 "command": AGY_MEMORY_HOOK_COMMAND,
                 "timeout": 10,
-            }
-        )
-        hook_entry["PostToolUse"] = [
+            },
+        ],
+        "PostToolUse": [
             {
                 "matcher": "write_file|edit_file",
                 "hooks": [
@@ -494,31 +405,43 @@ def install_agy(
                     }
                 ],
             }
-        ]
-        hook_entry["Stop"] = [
+        ],
+        "Stop": [
             {
                 "type": "command",
                 "command": AGY_MEMORY_HOOK_COMMAND,
                 "timeout": 10,
             }
-        ]
+        ],
+    }
+    update_text(hooks_path, json.dumps(hooks_data, indent=2, ensure_ascii=False) + "\n")
 
-    hooks_data[AGY_HOOK_KEY] = hook_entry
-    hooks_path.write_text(
-        json.dumps(hooks_data, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    print(f"updated {hooks_path} (hook key: '{AGY_HOOK_KEY}')")
-
-    if include_orchestration:
-        install_agy_orchestration_policy(gemini_md_path)
+    install_agy_orchestration_policy(gemini_md_path)
 
 
 def uninstall_agy(home: Path) -> None:
-    gemini_config, target_dir, hooks_path, gemini_md_path = agy_paths(home)
+    _, target_dir, hooks_path, gemini_md_path = agy_paths(home)
+    managed_names = (
+        "mode_arbiter_neon.md",
+        "mode_arbiter_carbon.md",
+        "mode_arbiter_hook.py",
+        "repo_memory_hook.py",
+        "config.json",
+    )
     if target_dir.exists():
-        shutil.rmtree(target_dir)
-        print(f"removed {target_dir}")
+        for name in managed_names:
+            path = target_dir / name
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+                print(f"removed {path}")
+        for runtime_dir_name in (".state", ".memory_state", "__pycache__"):
+            runtime_dir = target_dir / runtime_dir_name
+            if runtime_dir.is_dir() and not runtime_dir.is_symlink():
+                shutil.rmtree(runtime_dir)
+                print(f"removed {runtime_dir}")
+        if not any(target_dir.iterdir()):
+            target_dir.rmdir()
+            print(f"removed {target_dir}")
 
     if hooks_path.exists():
         raw_hooks = hooks_path.read_text(encoding="utf-8").strip()
@@ -550,7 +473,7 @@ def uninstall_agy(home: Path) -> None:
 def prompt_target_interactively() -> set[str]:
     print("Select platform target:")
     print("  [1] OpenAI Codex · GPT-6.3 Astra ($CODEX_HOME or ~/.codex)")
-    print("  [2] Google Antigravity / agy (~/.gemini)")
+    print("  [2] Google Antigravity / AGY (~/.gemini)")
     print("  [3] Both")
     choice = input("Enter choice [1/2/3]: ").strip().lower()
     if choice in ("1", "codex"):
@@ -565,7 +488,7 @@ def prompt_target_interactively() -> set[str]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Install or uninstall Mode Arbiter for Codex and/or Antigravity (agy)."
+        description="Install or uninstall Mode Arbiter for Codex and/or Antigravity (AGY)."
     )
     parser.add_argument(
         "--codex",
@@ -575,44 +498,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--agy",
         action="store_true",
-        help="Target Google Antigravity / agy (~/.gemini)",
+        help="Install the Neon / Carbon setup for Google Antigravity / AGY (~/.gemini)",
     )
     parser.add_argument(
         "--all",
         action="store_true",
-        help="Target both Codex and Antigravity (agy)",
+        help="Target both Codex and Antigravity (AGY)",
     )
     parser.add_argument(
         "--target",
         choices=["codex", "agy", "all"],
         help="Explicit target selector (equivalent to --codex / --agy / --all)",
-    )
-    parser.add_argument(
-        "--models",
-        nargs="+",
-        help="For --agy: override the Neon route (default: neon flash; use '*' for all models)",
-    )
-    parser.add_argument(
-        "--reminder-interval",
-        type=int,
-        help="For --agy: inject a short causal reminder every N user turns (default: 0 = off)",
-    )
-    parser.add_argument(
-        "--no-orchestration",
-        action="store_true",
-        help="For --agy: skip installing the Subagent & Repo Memory Policy block into ~/.gemini/GEMINI.md",
-    )
-    parser.add_argument(
-        "--memory",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="For --agy: enable or disable per-repo memory hooks (default: on for new installs)",
-    )
-    parser.add_argument(
-        "--skip-home",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="For --agy: skip (~) or include (--no-skip-home, default) repo memory when cwd is $HOME",
     )
     parser.add_argument(
         "--uninstall",
@@ -658,8 +554,6 @@ def main() -> None:
     home = (args.home or Path(os.path.expanduser("~"))).resolve()
 
     if "codex" in targets:
-        if args.memory is False and not args.uninstall:
-            parser.error("The Codex setup includes repo memory. --no-memory is for --agy only.")
         if sys.version_info < (3, 11):
             parser.error("The Codex installer requires Python 3.11+ to safely update config.toml.")
         codex = home / ".codex"
@@ -674,14 +568,7 @@ def main() -> None:
         return
 
     if "agy" in targets:
-        install_agy(
-            home,
-            models=parse_models_arg(args.models),
-            reminder_interval=args.reminder_interval,
-            include_orchestration=not args.no_orchestration,
-            enable_memory=args.memory,
-            skip_home=args.skip_home,
-        )
+        install_agy(home)
 
     notes: list[str] = []
     if "codex" in targets:

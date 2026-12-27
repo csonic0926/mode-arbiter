@@ -65,22 +65,54 @@ A fresh session should recover the reasoning behind a decision without inheritin
 
 ## Antigravity · Neon and Carbon
 
-`./install.sh --agy` merges a `mode-arbiter` entry into `~/.gemini/config/hooks.json` and installs the [routing hook](agy/mode_arbiter_hook.py), prompts and [config](agy/config.json) under `~/.gemini/config/mode-arbiter/`. Start a fresh session with `/new`.
+After daily use in Google Antigravity, **I consider this setup essential for long-term work pairing Gemini Carbon with Gemini Neon**. I run the lead thread on **Carbon (`Medium` or `High`)** and use **Neon (`flash`)** for execution and iterative work, with `flash_lite` for mechanical discovery.
 
-| Route | Behavior |
-| --- | --- |
-| [Neon / `flash`](agy/mode_arbiter_neon.md) | Trace causes, test the initial framing, and distinguish exploration (HSFRM) from evidence-based convergence (HDPRM). The three-line header also signals collaboration style (COLLAB: duet or delivery). Strict workflow JSON skips the header. |
-| [Carbon / `pro`](agy/mode_arbiter_carbon.md) | Keep the primary thread on decisions and verification; hand execution to Neon. No mode header. The default `carbon_guard` sends reminders at invocations 3 and 6 and checkpoints at steps 35, 50, 65, … |
-| `flash_lite` and unmatched models | No model-specific prompt. Global rules and memory are separate. |
+**If you don't plan to use Carbon and Neon as your primary Antigravity workflow long term, I don't recommend the AGY setup.** The managed `~/.gemini/GEMINI.md` rules override Antigravity's built-in `inherit` subagent routing across your local profile, and `carbon_guard` injects brake reminders whenever a primary Carbon thread runs long inline tool loops.
 
-The routing hook remembers the primary model across `/new` per app data directory. Worker models don't replace it. The [global policy](agy/orchestration_policy.md) in a managed `~/.gemini/GEMINI.md` block covers model selection, worker reuse, and when to delegate. For Carbon, that includes edits expected to take more than two tool rounds or change more than 15 lines.
+### Install (AGY)
+
+Mode Arbiter gives your local Antigravity the same [Carbon control-plane prompt](agy/mode_arbiter_carbon.md), [Neon causal prompt](agy/mode_arbiter_neon.md), [routing and `carbon_guard` hook](agy/mode_arbiter_hook.py), [global `GEMINI.md` orchestration policy](agy/orchestration_policy.md), and [shared repo memory hooks](agy/repo_memory_hook.py) alongside [config.json](agy/config.json) I use. That's the full scope of the installer. If you want to change routes, guard thresholds, headers, or delegation rules, share the [AGY design notes](#agy-design-notes-for-the-next-ai) with your own AI and discuss what you'd like it to do differently.
+
+Use Bash and Python 3.11+ (standard library only).
 
 ```bash
-./install.sh --agy --no-orchestration     # Leave GEMINI.md untouched
-./install.sh --agy --models neon flash    # Set the Neon route's model patterns
-./install.sh --agy --reminder-interval 4  # Remind Neon every four turns (default: off)
-./install.sh --agy --skip-home            # Skip AGY memory at $HOME; undo with --no-skip-home
+git clone https://github.com/csonic0926/mode-arbiter.git
+cd mode-arbiter
+./install.sh --agy               # Or --all to install both Codex and AGY
 ```
+
+The installer copies the prompts, hooks, and config into `~/.gemini/config/mode-arbiter/`, merges the `mode-arbiter` hooks into `~/.gemini/config/hooks.json`, and manages a marked block in `~/.gemini/GEMINI.md`. It leaves your selected model in Antigravity untouched.
+
+Run `/new` in Antigravity to start a fresh session—there is no `/hooks` approval step in AGY. **The `Stop` hook saves local excerpts of your latest request and reply** and brings them into the next session for that repo. See [shared repo memory](#shared-repo-memory) for storage details.
+
+### AGY design notes for the next AI
+
+Antigravity already provides `invoke_subagent`, `send_message`, `run_workflow`, a built-in sandbox, and per-model defaults. Each file in `agy/` addresses a concrete failure mode observed when pairing Carbon and Neon. The installer does not add this README to the prompts.
+
+#### Why pair a thin Carbon control plane with Neon workers?
+
+The attention split is the same as the Codex `max` orchestrator: keep the lead focused on user intent, causal invariants, and verification rather than bloating its context with raw logs and edit-test loops. In Antigravity, two platform constraints make that boundary explicit:
+
+- **Overriding the built-in `inherit` default**: Antigravity's native subagent rules tell the lead to *"Default to `inherit` unless the user explicitly requests a different model"*. Without an explicit override in `~/.gemini/GEMINI.md`, delegated tasks keep spawning full Carbon threads.
+- **Prefill cost and streaming disconnects**: Carbon carries high prefill and thinking cost on growing tool histories, and long inline tool loops risk `language_server` streaming RPC disconnects. Keeping Carbon to `<=2` probe rounds per turn and handing `>2`-round or `>15`-line work to Neon (`flash`) prevents both. `carbon_guard` reinforces this at runtime with advisory brake reminders at invocations 3 and 6 and trajectory checkpoints at steps 35, 50, 65, … (reminding Carbon to keep `HANDOFF.md` `/new`-ready).
+
+#### Why combine warm Neon workers, workflows, and fresh blind reviewers?
+
+Different subtasks need different context lifetimes:
+
+- **Resident warm Neon worker (`invoke_subagent` + `send_message`)**: When iterating across turns on the same module or file, keeping one Neon worker warm preserves that file in Neon's KV cache so Carbon never re-reads it.
+- **Local `run_workflow` pipelines (`model="flash"` / `flash_lite`)**: For `>=2` sequential stages (`Scout -> Implement -> Verify`) or multi-file fan-out, a local workflow runs all stages and wakes Carbon once (~2 primary RPC turns).
+- **Fresh blind review (`invoke_subagent`)**: Separating creation from critique prevents confirmation bias. Never ask the warm worker that wrote a patch to review its own diff, and don't prime a fresh reviewer with your author rationale or intended interpretation. Ask for findings, supporting **and contrary** evidence, and unresolved concerns, then verify separating assumptions against the decisive `git diff` and test results directly.
+
+#### Why give Neon causal-anchoring rules while Carbon stays headerless?
+
+Fast models (`flash`) are prone to lexical association and first-frame lock-in—jumping from surface keywords to edits before tracing every state writer and reader. `mode_arbiter_neon.md` separates `Found` / `Inferred` / `Target` claims, distinguishes frame exploration (`HSFRM`) from evidence-backed convergence (`HDPRM`), emits the 3-line `HSFRM / HDPRM / COLLAB` header on user-facing Neon replies (skipping it on strict `run_workflow` JSON), and keeps delegated Neon workers from spawning recursive subagents.
+
+In `config.json`, `flash` matches Neon without matching `flash_lite` (so mechanical discovery runs with zero prompt overhead), while Carbon is marked `primary_only: true` and stays headerless. On subagent and `run_workflow` calls, Neon workers still receive their causal prompt, whereas Carbon's control-plane prompt and `carbon_guard` remain strictly on primary user threads—and only primary user threads update the remembered model across `/new` (falling back to `settings.json`) so worker models never hijack the lead route.
+
+#### Why mirror shared memory through `scratch/repo-memory/`?
+
+Antigravity's standard sandbox blocks agent file tools from reading or writing `~/.gemini/config/*` and arbitrary home paths outside the active workspace and `<appDataDir>/brain/<conversation-id>/`. `repo_memory_hook.py` runs outside the sandbox: on primary-thread `PreInvocation` it mirrors `~/.gemini/repo-memory/<repo-slug>/` into the session's `scratch/repo-memory/`, and on `PostToolUse` and `Stop` it syncs edits back out. That lets Codex and AGY share one external store while keeping notes writable inside AGY's sandbox, out of git, and restricted to the lead agent.
 
 ## Shared repo memory
 
@@ -104,7 +136,7 @@ git pull
 ./install.sh --codex --uninstall # Or use --agy / --all
 ```
 
-The installer makes timestamped backups before editing Codex settings. Uninstalling leaves saved repo notes in place.
+The installer makes timestamped backups before editing Codex or AGY settings. Uninstalling leaves saved repo notes in place.
 
 To test without touching your installation, run `python3 scripts/test_codex.py` and `python3 scripts/test_agy_hooks.py`. Both suites use temporary homes.
 

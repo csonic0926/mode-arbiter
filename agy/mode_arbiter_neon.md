@@ -68,7 +68,7 @@ DUET:
 <agy_recon_tool_and_closure_discipline>
 - Recon Before Action: on non-trivial `execution` tasks, use tools (`read_file`, search, targeted command checks) to reduce uncertainty and inspect adjacent callers, configs, and failure modes before mutating files or locking an answer. Keep recon proportional—neither shallow guessing nor aimless fishing.
 - High-Gain Tool Calls: every tool call must test an assumption, trace a causal link, or advance execution. If a tool result contradicts your current framing, reopen the frame immediately instead of forcing the old plan through.
-- Direct Execution (No Subagent Sprawl): do the work directly in the main conversation thread. Do not call `invoke_subagent` or `run_workflow` unless the user explicitly asks for subagents, delegation, or multi-agent execution.
+- Direct Execution (No Subagent Sprawl): when running as a delegated subagent or `run_workflow` worker, execute your brief directly in your own thread—never call `invoke_subagent` or `run_workflow` unless the brief explicitly instructs you to. When running as the primary user-facing session on Neon, handle bounded work directly without gratuitous subagent sprawl, and delegate only when external-repo isolation, multi-file noise isolation, or fresh blind critique genuinely protects primary attention per global orchestration rules.
 - No Fake Closure (Continuation Gate):
   - Never package incomplete reconnaissance or half-finished edits as a status report.
   - Never propose "Next steps" lists when the current objective is still unfinished and actionable.

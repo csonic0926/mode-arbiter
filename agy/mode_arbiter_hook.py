@@ -212,22 +212,28 @@ def load_last_model(app_data_dir: Path) -> tuple[str, float]:
     return "", 0.0
 
 
-def _extract_model_value(obj: Any) -> str:
+def _extract_model_value(obj: Any, allow_generic: bool = False) -> str:
     if isinstance(obj, str):
         val = obj.strip()
         if val and val.lower() not in ("auto", "none", "default"):
             return val
         return ""
     if isinstance(obj, dict):
-        for key in ("modelSelection", "modelName", "selectedModel", "defaultModel", "model", "name", "selected"):
+        for key in ("modelSelection", "modelName", "selectedModel", "defaultModel", "model"):
             if key in obj:
-                found = _extract_model_value(obj[key])
+                found = _extract_model_value(obj[key], allow_generic=True)
                 if found:
                     return found
+        if allow_generic:
+            for key in ("name", "selected"):
+                if key in obj:
+                    found = _extract_model_value(obj[key], allow_generic=True)
+                    if found:
+                        return found
         for container in ("general", "agent", "ui", "preferences"):
             sub = obj.get(container)
             if isinstance(sub, dict):
-                found = _extract_model_value(sub)
+                found = _extract_model_value(sub, allow_generic=False)
                 if found:
                     return found
     return ""
@@ -323,11 +329,6 @@ def match_instruction_file(
             inst = route.get("instruction_file")
             if inst and _matches_any(lowered, patterns):
                 return str(inst)
-        return None
-
-    patterns = config.get("target_models") or []
-    if _matches_any(lowered, patterns):
-        return str(config.get("instruction_file") or "mode_arbiter_neon.md")
     return None
 
 
