@@ -79,6 +79,9 @@ def run_hook(
     )
     assert proc.stdout.strip(), f"Expected JSON stdout, got empty (stderr={proc.stderr})"
     parsed = json.loads(proc.stdout)
+    if isinstance(payload, dict) and payload.get("hookEventName") == "Stop":
+        assert parsed == {"decision": "stop"}
+        return parsed
     return assert_valid_pre_invocation_schema(parsed)
 
 
@@ -621,6 +624,7 @@ def test_installer_legacy_upgrade_and_fail_open() -> None:
         assert upgraded["reminder_interval"] == 4
         assert upgraded["repo_memory"]["skip_home"] is False
         assert upgraded["repo_memory"]["max_memory_lines"] == 120
+        assert "mode" not in upgraded["repo_memory"]
 
         # Fail-open on malformed JSON stdin
         bad = run_hook(hook, "{not valid json", tmp_home)

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import sys
@@ -15,13 +17,20 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 
-CODEX_SKILLS = [
-    "codex-user-intent-task-calibration",
-    "codex-dialogue-state-compression",
-    "codex-conversation-mode",
-    "codex-continuation-phase-gate",
-]
-CODEX_MODEL_INSTRUCTIONS_VALUE = "~/.codex/instructions/mode_arbiter_codex.md"
+# Removal only: identify unmodified files from the last pre-Astra release.
+# Never scan other skills or delete a user's customized copy.
+RETIRED_PROMPT_SHA256 = "c6f8c3c5ad1675f42d9573dd21d74b74b2aee6ebf7fe9ab195f47cf1ae78ea6f"
+RETIRED_SKILL_SHA256 = {
+    "codex-continuation-phase-gate": "d555263da666509a55901b783b757d970b29ba3f9be09c53e3297e3d5ee9113e",
+    "codex-conversation-mode": "6ab84006dee8a5ef6caa8b385e71b4c9b1ff0db82ee62427811c7cdd946b67f8",
+    "codex-dialogue-state-compression": "8c5c8d5d10ea0d0a1a6f772b5d24990f9400519b1a05a7bb0cbb4eca12f6226f",
+    "codex-user-intent-task-calibration": "01f29f2b773c806b2351388d780acf6dda734a2288af428bb961005965db108a",
+}
+CODEX_BEGIN = "<!-- BEGIN MODE-ARBITER CODEX -->"
+CODEX_END = "<!-- END MODE-ARBITER CODEX -->"
+CODEX_BLOCK_RE = re.compile(rf"{CODEX_BEGIN}.*?{CODEX_END}\n?", re.DOTALL)
+BRIDGE_EXAMPLE = "python3 -E -s ~/.codex/mode-arbiter/bridge.py"
+BRIDGE_COMMAND = r""".+? -E -s .+?/bridge\.py['"]?"""
 
 AGY_HOOK_KEY = "mode-arbiter"
 AGY_HOOK_COMMAND = "python3 ~/.gemini/config/mode-arbiter/mode_arbiter_hook.py"
@@ -35,7 +44,7 @@ ORCH_BLOCK_RE = re.compile(
 
 
 def timestamp() -> str:
-    return _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    return _dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 
 
 def copy_file(src: Path, dst: Path, executable: bool = False) -> None:
@@ -59,67 +68,177 @@ def backup_file(path: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def codex_paths(home: Path) -> tuple[Path, Path, Path, Path]:
-    codex_dir = home / ".codex"
-    return (
-        codex_dir,
-        codex_dir / "instructions",
-        codex_dir / "skills",
-        codex_dir / "config.toml",
-    )
+def read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8") if path.exists() else ""
 
 
-def install_codex(home: Path) -> None:
-    codex_dir, instructions_dir, skills_dir, config_path = codex_paths(home)
-    copy_file(ROOT / "mode_arbiter_codex.md", instructions_dir / "mode_arbiter_codex.md")
-    for skill in CODEX_SKILLS:
-        copy_file(ROOT / "skills" / skill / "SKILL.md", skills_dir / skill / "SKILL.md")
+def update_text(path: Path, text: str) -> None:
+    if read_text(path) == text:
+        return
+    if path.exists():
+        backup_file(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    print(f"updated {path}")
 
-    codex_dir.mkdir(parents=True, exist_ok=True)
-    if config_path.exists():
-        backup_file(config_path)
-        text = config_path.read_text(encoding="utf-8")
+
+def codex_config(text: str, prompt: Path, uninstall: bool, *, pre_astra: bool) -> str:
+    """Edit only the root setting. Never append it inside the last TOML table."""
+    import tomllib
+
+    key = "model_instructions_file"
+    config = tomllib.loads(text)
+    managed = (str(prompt), "~/.codex/instructions/mode_arbiter_codex.md")
+    # The old installer appended this exact line at EOF, sometimes inside a
+    # profile or project table. Only repair that footprint on a legacy upgrade.
+    trailer = f'{key} = "{managed[1]}"\n'
+    if pre_astra and key not in config and text.endswith("\n" + trailer):
+        text = text[:-len(trailer)]
+        config = tomllib.loads(text)
+    old = config.get(key)
+    if uninstall and old not in managed:
+        return text
+    line = f"{key} = {json.dumps(str(prompt), ensure_ascii=False)}\n"
+    if old is None:
+        return line + text
+
+    # Keep a displaced user setting in place, commented out, for uninstall.
+    previous = "# mode-arbiter previous: "
+    match = re.search(r"(?m)^[ \t]*model_instructions_file[ \t]*=.*(?:\n|$)", text)
+    if not match:
+        raise ValueError(f"Cannot safely update {key}; use a single unquoted key.")
+    before, after = text[:match.start()], text[match.end():]
+    if uninstall:
+        del config[key]
+        line = ""
+        if after.startswith(previous):
+            saved = after[len(previous):].partition("\n")[0]
+            restored = tomllib.loads(saved)
+            if set(restored) == {key}:
+                config.update(restored)
+                after = after[len(previous):]
+    elif old == str(prompt):
+        return text
     else:
-        text = ""
-
-    line = f'model_instructions_file = "{CODEX_MODEL_INSTRUCTIONS_VALUE}"'
-    pattern = re.compile(r'(?m)^\s*model_instructions_file\s*=\s*"[^"]*"\s*$')
-    if pattern.search(text):
-        text = pattern.sub(line, text)
-    else:
-        if text and not text.endswith("\n"):
-            text += "\n"
-        if text:
-            text += "\n"
-        text += line + "\n"
-
-    config_path.write_text(text, encoding="utf-8")
-    print(f"updated {config_path}")
+        config[key] = str(prompt)
+        if old not in managed:
+            line += previous + match.group()
+    updated = before + line + after
+    if tomllib.loads(updated) != config:
+        raise ValueError(f"Refusing to change other TOML settings while editing {key}.")
+    return updated
 
 
-def uninstall_codex(home: Path) -> None:
-    _, instructions_dir, skills_dir, config_path = codex_paths(home)
-    inst_file = instructions_dir / "mode_arbiter_codex.md"
-    if inst_file.exists():
-        inst_file.unlink()
-        print(f"removed {inst_file}")
+def codex_hooks(text: str, command: str, previous: str | None, enabled: bool) -> str:
+    """Merge just our two command handlers, leaving other events and groups alone."""
+    data = json.loads(text) if text.strip() else {}
+    if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
+        raise ValueError("Expected an object with a 'hooks' map in Codex hooks.json.")
+    hooks = data.get("hooks", {})
+    changed = False
+    for event in ("SessionStart", "Stop"):
+        groups = hooks.get(event, [])
+        if not isinstance(groups, list):
+            raise ValueError(f"Expected a list for Codex {event} hooks.")
+        found = False
+        for group in list(groups):
+            handlers = group["hooks"]
+            for handler in list(handlers):
+                cmd = handler.get("command")
+                if handler.get("type") != "command" or not cmd or cmd not in (command, previous):
+                    continue
+                if enabled and not found:
+                    changed |= cmd != command
+                    handler["command"] = command
+                    found = True
+                else:
+                    handlers.remove(handler)
+                    changed = True
+                    if not handlers:
+                        groups.remove(group)
+        if enabled and not found:
+            groups.append({"hooks": [{"type": "command", "command": command, "timeout": 15}]})
+            changed = True
+        if groups:
+            hooks[event] = groups
+        elif changed:
+            hooks.pop(event, None)
+    if not changed:
+        return text
+    data["hooks"] = hooks
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
-    for skill in CODEX_SKILLS:
-        skill_dir = skills_dir / skill
-        if skill_dir.exists():
-            shutil.rmtree(skill_dir)
-            print(f"removed {skill_dir}")
 
-    if config_path.exists():
-        text = config_path.read_text(encoding="utf-8")
-        pattern = re.compile(
-            r'(?m)^\s*model_instructions_file\s*=\s*"~/.codex/instructions/mode_arbiter_codex\.md"\s*\n?'
+def file_digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def remove_stock_file(path: Path, *digests: str) -> None:
+    if path.resolve() != path:  # Never follow a linked skill or directory to delete its source.
+        return
+    if path.is_file() and file_digest(path) in digests:
+        path.unlink()
+        print(f"removed {path}")
+        if not any(path.parent.iterdir()):
+            path.parent.rmdir()
+
+
+def configure_codex(codex: Path, *, uninstall: bool) -> None:
+    prompt = codex / "instructions" / "mode_arbiter_codex.md"
+    agents = codex / "AGENTS.md"
+    config = codex / "config.toml"
+    hooks = codex / "hooks.json"
+    runtime = codex / "mode-arbiter"
+    command = shlex.join([sys.executable, "-E", "-s", str(runtime / "bridge.py")])
+    template = (ROOT / "codex" / "AGENTS.md").read_text(encoding="utf-8").strip()
+    policy = read_text(agents)
+    block = CODEX_BLOCK_RE.search(policy)
+
+    # Adopt an exact, previously hand-installed Astra pair (only paths may differ).
+    # Its hook command must be replaced, not registered twice.
+    previous = None
+    if not block and not uninstall:
+        manual = re.escape(template).replace(re.escape(BRIDGE_EXAMPLE), BRIDGE_COMMAND)
+        block = re.search(rf"^{manual}$\n?", policy, re.MULTILINE)
+    if block:
+        old = re.search(
+            rf'^({BRIDGE_COMMAND}) "/absolute/path/to/target/repo"$', block.group(), re.MULTILINE
         )
-        if pattern.search(text):
-            backup_file(config_path)
-            new_text = pattern.sub("", text)
-            config_path.write_text(new_text, encoding="utf-8")
-            print(f"cleaned {config_path}")
+        if old:
+            previous = old.group(1)
+    if uninstall:
+        policy = CODEX_BLOCK_RE.sub("", policy)
+    else:
+        body = template.replace(BRIDGE_EXAMPLE, command)
+        managed = f"{CODEX_BEGIN}\n{body}\n{CODEX_END}\n"
+        if block:
+            policy = policy[:block.start()] + managed + policy[block.end():]
+        else:
+            sep = "\n" if policy and not policy.endswith("\n") else ""
+            policy += sep + managed
+
+    # Validate both config formats before touching any files.
+    pre_astra = prompt.is_file() and file_digest(prompt) == RETIRED_PROMPT_SHA256
+    toml_text = codex_config(read_text(config), prompt, uninstall, pre_astra=pre_astra)
+    hook_text = codex_hooks(read_text(hooks), command, previous, enabled=not uninstall)
+    if pre_astra:
+        for name, digest in RETIRED_SKILL_SHA256.items():
+            remove_stock_file(codex / "skills" / name / "SKILL.md", digest)
+
+    if uninstall:
+        remove_stock_file(prompt, file_digest(ROOT / prompt.name), RETIRED_PROMPT_SHA256)
+    else:
+        update_text(prompt, (ROOT / prompt.name).read_text(encoding="utf-8"))
+    for source in (ROOT / "codex" / "bridge.py", ROOT / "agy" / "repo_memory_hook.py"):
+        if uninstall:
+            remove_stock_file(runtime / source.name, file_digest(source))
+        else:
+            update_text(runtime / source.name, source.read_text(encoding="utf-8"))
+    update_text(hooks, hook_text)
+    update_text(agents, policy)
+    update_text(config, toml_text)
+    if not uninstall:
+        print("Review the SessionStart and Stop commands in Codex with /hooks.")
 
 
 # ---------------------------------------------------------------------------
@@ -209,7 +328,6 @@ def install_agy(
     reminder_interval: int | None = None,
     include_orchestration: bool = True,
     enable_memory: bool | None = None,
-    memory_mode: str | None = None,
     skip_home: bool | None = None,
 ) -> None:
     gemini_config, target_dir, hooks_path, gemini_md_path = agy_paths(home)
@@ -307,10 +425,11 @@ def install_agy(
     template_cfg["carbon_guard"] = guard_cfg
 
     mem_cfg = dict(template_cfg.get("repo_memory") or default_mem_cfg)
+    old_mode = mem_cfg.pop("mode", None)
+    if old_mode and old_mode != "standalone":
+        print("Repo memory now uses ~/.gemini/repo-memory only. Notes elsewhere are not migrated; see README.")
     if enable_memory is not None:
         mem_cfg["enabled"] = enable_memory
-    if memory_mode is not None:
-        mem_cfg["mode"] = memory_mode
     if skip_home is not None:
         mem_cfg["skip_home"] = skip_home
     template_cfg["repo_memory"] = mem_cfg
@@ -329,7 +448,7 @@ def install_agy(
         f"({routing_summary}, "
         f"carbon_guard={guard_cfg.get('enabled')}, "
         f"reminder_interval={template_cfg.get('reminder_interval')}, "
-        f"repo_memory={mem_cfg.get('enabled')}/{mem_cfg.get('mode')}, "
+        f"repo_memory={mem_cfg.get('enabled')}, "
         f"skip_home={mem_cfg.get('skip_home')})"
     )
 
@@ -430,7 +549,7 @@ def uninstall_agy(home: Path) -> None:
 
 def prompt_target_interactively() -> set[str]:
     print("Select platform target:")
-    print("  [1] OpenAI Codex (~/.codex)")
+    print("  [1] OpenAI Codex · GPT-6.3 Astra ($CODEX_HOME or ~/.codex)")
     print("  [2] Google Antigravity / agy (~/.gemini)")
     print("  [3] Both")
     choice = input("Enter choice [1/2/3]: ").strip().lower()
@@ -451,7 +570,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--codex",
         action="store_true",
-        help="Target OpenAI Codex (~/.codex)",
+        help="Install the GPT-6.3 Astra setup for OpenAI Codex ($CODEX_HOME or ~/.codex)",
     )
     parser.add_argument(
         "--agy",
@@ -471,7 +590,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--models",
         nargs="+",
-        help="For --agy: model substring pattern(s) to activate Mode Arbiter on (default: neon; use '*' for all models)",
+        help="For --agy: override the Neon route (default: neon flash; use '*' for all models)",
     )
     parser.add_argument(
         "--reminder-interval",
@@ -484,14 +603,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="For --agy: skip installing the Subagent & Repo Memory Policy block into ~/.gemini/GEMINI.md",
     )
     parser.add_argument(
-        "--no-memory",
-        action="store_true",
-        help="For --agy: disable the cross-session per-repo memory & /new handoff hook",
-    )
-    parser.add_argument(
-        "--memory-mode",
-        choices=["auto", "claude", "standalone"],
-        help="For --agy: durable MEMORY.md storage ('auto' shares ~/.claude/projects/<slug>/memory when ~/.claude exists; 'standalone' uses ~/.gemini/repo-memory)",
+        "--memory",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="For --agy: enable or disable per-repo memory hooks (default: on for new installs)",
     )
     parser.add_argument(
         "--skip-home",
@@ -542,24 +657,29 @@ def main() -> None:
     targets = resolve_targets(args, parser)
     home = (args.home or Path(os.path.expanduser("~"))).resolve()
 
+    if "codex" in targets:
+        if args.memory is False and not args.uninstall:
+            parser.error("The Codex setup includes repo memory. --no-memory is for --agy only.")
+        if sys.version_info < (3, 11):
+            parser.error("The Codex installer requires Python 3.11+ to safely update config.toml.")
+        codex = home / ".codex"
+        if args.home is None and os.environ.get("CODEX_HOME"):
+            codex = Path(os.environ["CODEX_HOME"]).expanduser().resolve()
+        configure_codex(codex, uninstall=args.uninstall)
+
     if args.uninstall:
-        if "codex" in targets:
-            uninstall_codex(home)
         if "agy" in targets:
             uninstall_agy(home)
         print("\nUninstall complete.")
         return
 
-    if "codex" in targets:
-        install_codex(home)
     if "agy" in targets:
         install_agy(
             home,
             models=parse_models_arg(args.models),
             reminder_interval=args.reminder_interval,
             include_orchestration=not args.no_orchestration,
-            enable_memory=False if args.no_memory else (True if args.memory_mode else None),
-            memory_mode=args.memory_mode,
+            enable_memory=args.memory,
             skip_home=args.skip_home,
         )
 
@@ -567,9 +687,7 @@ def main() -> None:
     if "codex" in targets:
         notes.append("Restart Codex or open a new Codex session.")
     if "agy" in targets:
-        notes.append(
-            "Global GEMINI.md rules and hooks apply immediately; run /new inside any repo to start with lean cross-session memory."
-        )
+        notes.append("Run /new in Antigravity to start a fresh session.")
     print("\nDone. " + " ".join(notes))
 
 
