@@ -28,6 +28,7 @@
   "repo_memory": {
     "enabled": true,
     "skip_home": false,
+    "skip_ephemeral": true,
     "max_memory_lines": 120,
     "max_handoff_lines": 60
   }

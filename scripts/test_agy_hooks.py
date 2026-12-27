@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTALLER = ROOT / "scripts" / "install.py"
@@ -659,7 +661,7 @@ def test_installer_legacy_upgrade_and_fail_open() -> None:
             check=True,
         )
         combined1 = proc1.stdout + proc1.stderr
-        assert "not migrated" in combined1 and "~/.gemini/repo-memory" in combined1, (
+        assert "not migrated" in combined1 and "~/.local/share/mode-arbiter/repo-memory" in combined1, (
             f"Expected repo_memory.mode migration notice, got: {combined1}"
         )
 
@@ -806,6 +808,188 @@ def test_installer_legacy_upgrade_and_fail_open() -> None:
         assert (custom_home / ".gemini" / "GEMINI.md").read_text(encoding="utf-8") == "  # Existing Rule\n"
 
 
+def test_memory_revisit_respects_prior_checkout() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td).resolve()
+        hook = install_into_temp_home(home).with_name("repo_memory_hook.py")
+        art = home / "session"
+        mirror = art / "scratch/repo-memory"
+        a, b = home / "A", home / "B"
+        a.mkdir()
+        b.mkdir()
+
+        def visit(repo: Path, invocation: int = 0) -> str:
+            payload = {"conversationId": "switch", "cwd": str(repo), "invocationNum": invocation,
+                       "artifactDirectoryPath": str(art), "lastUserInput": "<USER_REQUEST>go</USER_REQUEST>"}
+            res = run_hook(hook, payload, home)
+            return res["injectSteps"][0]["systemMessage"]["systemMessage"] if res else ""
+
+        def write_handoff(text: str) -> None:
+            path = mirror / "HANDOFF.md"
+            path.write_text(text)
+            run_hook(hook, {"hookEventName": "PostToolUse", "cwd": str(a),
+                            "artifactDirectoryPath": str(art),
+                            "toolCall": {"name": "write_file", "args": {"Path": str(path)}}}, home)
+
+        visit(a)
+        write_handoff("A1")
+        store = next((home / ".local/share/mode-arbiter/repo-memory").glob("A-*"))
+        handoff = store / "handoff/HANDOFF.md"
+        visit(b)
+        handoff.write_text("A2 from Codex")
+        msg = visit(a)
+        assert "<repo_memory_update>" in msg and "HANDOFF.md" in msg, msg
+        assert (mirror / "HANDOFF.md").read_text() == "A2 from Codex"
+
+        # Revisiting again must neither nag nor acknowledge the still-unseen A2.
+        assert not visit(b)
+        assert not visit(a)
+        write_handoff("A3")
+        assert handoff.read_text() == "A3"
+        assert [p.read_text() for p in handoff.parent.glob("HANDOFF.md.conflict-*")] == ["A2 from Codex"]
+
+        # A non-git temp folder has no store. A write via a remembered scratch
+        # path in that context must not later be published to A.
+        with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+            assert not visit(Path(temp))
+            assert not (mirror / "HANDOFF.md").exists()
+            (mirror / "HANDOFF.md").write_text("temporary note")
+            assert not visit(a, 1)
+            assert (mirror / "HANDOFF.md").read_text() == "A3"
+
+        # Switch mid-turn before a pending write has flushed. Never show A's pending edits in B.
+        topic = mirror / "new.md"
+        topic.write_text("local draft")
+        visit(b, 1)
+        assert not topic.exists()
+        canonical = store / "memory/new.md"
+        canonical.parent.mkdir(exist_ok=True)
+        canonical.write_text("external topic")
+        assert "new.md" in visit(a, 2)
+        assert topic.read_text() == "local draft"
+        run_hook(hook, {"hookEventName": "Stop", "cwd": str(a), "artifactDirectoryPath": str(art)}, home)
+        assert canonical.read_text() == "local draft"
+        assert [p.read_text() for p in canonical.parent.glob("new.md.conflict-*")] == ["external topic"]
+
+
+def test_memory_concurrent_worktree_pushes() -> None:
+    if os.name != "posix":
+        return
+    with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HOME": td, "MODE_ARBITER_HOME": td}):
+        home = Path(td).resolve()
+        hook = install_into_temp_home(home).with_name("repo_memory_hook.py")
+        main, wt = home / "main", home / "feature"
+        subprocess.run(["git", "init", "-q", "--separate-git-dir", str(home / "data.git"), str(main)],
+                       check=True)
+        subprocess.run(["git", "-C", str(main), "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                        "commit", "-qm", "init", "--allow-empty", "--no-gpg-sign"], check=True)
+        subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "--detach", str(wt)], check=True)
+        memory = runpy.run_path(str(hook))
+        durable, handoff = memory["resolve_storage_dirs"](main)
+        wt_durable, wt_handoff = memory["resolve_storage_dirs"](wt)
+        assert durable == wt_durable and handoff != wt_handoff
+        durable.mkdir(parents=True)
+        target = durable / "topic.md"
+        target.write_text("original")
+        pushes = []
+        for repo, text in [(main, "first"), (wt, "second")]:
+            art = home / f"session-{repo.name}"
+            payload = {"conversationId": repo.name, "cwd": str(repo), "artifactDirectoryPath": str(art),
+                       "lastUserInput": "<USER_REQUEST>write</USER_REQUEST>"}
+            run_hook(hook, payload, home)
+            path = art / "scratch/repo-memory/topic.md"
+            assert path.read_text() == "original"
+            path.write_text(text)
+            pushes.append(dict(payload, hookEventName="PostToolUse",
+                               toolCall={"name": "write_file", "args": {"Path": str(path)}}))
+
+        # Schedule the other writer *between* the first writer's canonical read and replace.
+        # Non-blocking flock in the child lets us retry a serialized push without sleeps.
+        compete = """
+import fcntl, json, sys
+import repo_memory_hook as hook
+lock = fcntl.flock
+fcntl.flock = lambda fd, op: lock(fd, op | fcntl.LOCK_NB)
+try:
+    hook.dispatch(json.load(sys.stdin))
+except BlockingIOError:
+    sys.exit(75)
+"""
+        read = Path.read_bytes
+        attempts = []
+
+        def interleave(path: Path) -> bytes:
+            data = read(path)
+            if path == target:
+                proc = subprocess.run([sys.executable, "-c", compete], cwd=hook.parent,
+                                      input=json.dumps(pushes[1]), text=True, timeout=10)
+                attempts.append(proc.returncode)
+            return data
+
+        with patch.object(Path, "read_bytes", interleave):
+            memory["dispatch"](pushes[0])
+        assert attempts == [75], f"Second checkout was not serialized: {attempts}"
+        run_hook(hook, pushes[1], home)
+        assert target.read_text() == "second"
+        assert [p.read_text() for p in durable.glob("topic.md.conflict-*")] == ["first"]
+
+
+def test_memory_symlink_checkout_key_consistency() -> None:
+    if os.name != "posix":
+        return
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td).resolve()
+        hook = install_into_temp_home(home).with_name("repo_memory_hook.py")
+        real_repo = home / "real-repo"
+        (real_repo / ".git").mkdir(parents=True)
+        link_repo = home / "link-repo"
+        link_repo.symlink_to(real_repo)
+
+        art = home / "sym-session"
+        mirror = art / "scratch/repo-memory"
+        res1 = run_hook(
+            hook,
+            {
+                "conversationId": "sym",
+                "cwd": str(link_repo),
+                "invocationNum": 0,
+                "artifactDirectoryPath": str(art),
+                "lastUserInput": "<USER_REQUEST>start via symlink</USER_REQUEST>",
+            },
+            home,
+        )
+        assert "<repo_memory>" in res1["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        mem_file = mirror / "MEMORY.md"
+        mem_file.write_text("Synced across symlink and realpath\n", encoding="utf-8")
+        run_hook(
+            hook,
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": "sym",
+                "cwd": str(real_repo),
+                "artifactDirectoryPath": str(art),
+                "toolCall": {"name": "write_file", "args": {"Path": str(mem_file)}},
+            },
+            home,
+        )
+        store = next((home / ".local/share/mode-arbiter/repo-memory").glob("real-repo-*"))
+        assert (store / "memory/MEMORY.md").read_text(encoding="utf-8") == "Synced across symlink and realpath\n"
+
+        res2 = run_hook(
+            hook,
+            {
+                "conversationId": "sym",
+                "cwd": str(real_repo),
+                "invocationNum": 0,
+                "artifactDirectoryPath": str(art),
+                "lastUserInput": "<USER_REQUEST>continue via realpath</USER_REQUEST>",
+            },
+            home,
+        )
+        assert res2 == {}, f"Expected no duplicate injection across symlink/realpath, got {res2}"
+
+
 def main() -> None:
     tests = [
         test_flash_vs_flash_lite_matching,
@@ -813,6 +997,9 @@ def main() -> None:
         test_carbon_inline_loop_brake_and_subagent_exemption,
         test_carbon_trajectory_step_checkpoints,
         test_installer_legacy_upgrade_and_fail_open,
+        test_memory_revisit_respects_prior_checkout,
+        test_memory_concurrent_worktree_pushes,
+        test_memory_symlink_checkout_key_consistency,
     ]
     for fn in tests:
         fn()

@@ -2,9 +2,9 @@
 """Exercise actual installed Codex settings, commands and AGY interoperability."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-import re
 import shlex
 import subprocess
 import sys
@@ -33,8 +33,8 @@ class CodexInstall(unittest.TestCase):
         self.prompt = self.codex / "instructions" / "mode_arbiter_codex.md"
 
     def install(self, *args: str, target="--codex"):
-        subprocess.run([sys.executable, str(INSTALLER), "--home", str(self.home), target, *args],
-                       text=True, env=self.env, stdout=subprocess.PIPE, check=True)
+        return subprocess.check_output([sys.executable, str(INSTALLER), "--home", str(self.home), target, *args],
+                                       text=True, env=self.env)
 
     def command(self, event: str) -> str:
         return json.loads(self.hooks.read_text())["hooks"][event][-1]["hooks"][0]["command"]
@@ -149,21 +149,440 @@ class CodexInstall(unittest.TestCase):
         self.assertFalse(self.hooks.exists())
         self.assertFalse(self.config.exists())
 
-    def test_legacy_store_and_isolated_new_repos(self):
+    def test_legacy_hook_upgrade_preserves_scoped_and_unrelated_commands(self):
+        old = self.home / ".local/share/codex-repo-memory/bridge.py"
+        legacy = shlex.join(["/usr/bin/python3.13", "-E", "-s", str(old)])
+        custom = [
+            {"matcher": "resume", "hooks": [{"type": "command", "command": legacy}]},
+            {"hooks": [{"type": "command", "command": cmd} for cmd in (
+                f"hook-audit --check {shlex.quote(str(old))}", f"wrapper {legacy}", f"{legacy} --custom",
+                "python3 -E -s /opt/local-tools/codex-repo-memory/bridge.py",
+            )]},
+        ]
+        global_hook = {"hooks": [{"type": "command", "command": legacy}]}
+        before = {"hooks": {"SessionStart": [*custom, global_hook, global_hook]}}
+        self.hooks.write_text(json.dumps(before))
+        self.install("--uninstall")
+        self.assertEqual(json.loads(self.hooks.read_text()), before)
         self.install()
-        old = self.home / "previous"
-        old.mkdir()
-        store = self.home / ".gemini/repo-memory" / re.sub("[^A-Za-z0-9]", "-", str(old))
-        (store / "memory").mkdir(parents=True)
-        (store / "memory/MEMORY.md").write_text("Existing standalone notes")
-        context = self.invoke("SessionStart", old)["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("Existing standalone notes", context)
+        groups = json.loads(self.hooks.read_text())["hooks"]["SessionStart"]
+        self.assertEqual(groups[:-1], custom)
+        self.assertEqual(groups[-1], {"hooks": [{"type": "command", "command": self.command("Stop")}]})
+        # A matcher manually added to our own runtime must not cause duplicate
+        # calls on reinstall or leave a hook to a deleted script on uninstall.
+        hooks = json.loads(self.hooks.read_text())
+        hooks["hooks"]["SessionStart"][-1]["matcher"] = "resume"
+        self.hooks.write_text(json.dumps(hooks))
+        self.install()
+        upgraded = json.loads(self.hooks.read_text())["hooks"]["SessionStart"]
+        self.assertEqual(upgraded[:-1], custom)
+        self.assertNotIn("matcher", upgraded[-1])
+        self.install("--uninstall")
+        self.assertEqual(json.loads(self.hooks.read_text()), {"hooks": {"SessionStart": custom}})
+
+    def test_legacy_store_notice_once_per_install_without_migration(self):
+        note = self.home / ".gemini/repo-memory/old/memory/MEMORY.md"
+        note.parent.mkdir(parents=True)
+        note.write_text("keep this here")
+        cfg = self.home / ".gemini/config/mode-arbiter/config.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({"repo_memory": {"mode": "auto"}}))
+        for target in ("--codex", "--agy", "--all"):
+            with self.subTest(target=target):
+                output = self.install(target=target)
+                self.assertEqual(output.count("not migrated"), 1)
+                self.assertIn("~/.gemini/repo-memory", output)
+                self.assertIn("~/.local/share/mode-arbiter/repo-memory", output)
+                self.assertEqual(note.read_text(), "keep this here")
+                self.assertFalse((self.home / ".local/share/mode-arbiter/repo-memory").exists())
+
+    def test_manual_lookup_honors_skip_and_disabled_memory(self):
+        self.install()
+        cmd = shlex.split(self.command("SessionStart"))
+        config = self.codex / "mode-arbiter/config.json"
+        with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+            for cwd, enabled in ((Path(temp), True), (self.home, False)):
+                with self.subTest(cwd=cwd):
+                    config.write_text(json.dumps({"repo_memory": {"enabled": enabled}}))
+                    self.assertEqual(self.invoke("SessionStart", cwd), {})
+                    lookup = subprocess.check_output([*cmd, str(cwd)], env=self.env, text=True)
+                    self.assertIn("Do not read or write repo notes", lookup)
+                    self.assertNotIn("directory:", lookup)
+
+    def test_image_only_turn_replaces_last_request_but_synthetic_context_does_not(self):
+        self.install()
+        transcript = self.home / "log.jsonl"
+
+        def event(text, **kwargs):
+            return {"type": "event_msg", "payload": {"type": "user_message", "message": text, **kwargs}}
+
+        def response(*blocks):
+            return {"type": "response_item", "payload": {"type": "message", "role": "user", "content": blocks}}
+
+        synthetic = {"type": "input_text", "text": "<environment_context>ignore</environment_context>"}
+        image = {"type": "input_image", "image_url": "private-image-data"}
+        for turn, expected in (
+            (event("", images=["private-image-data"]), "[image only]"),
+            (event("", local_images=["private-image-data"]), "[image only]"),
+            (response(image), "[image only]"),
+            (response(image, synthetic, {"type": "input_text", "text": "Caption"}), "Caption"),
+            (response(synthetic), "Earlier request"),
+        ):
+            with self.subTest(turn=turn):
+                records = [event("Earlier request"), turn, response(synthetic), event("<turn_aborted>")]
+                transcript.write_text("".join(json.dumps(r) + "\n" for r in records))
+                self.invoke("Stop", self.home, transcript_path=str(transcript), last_assistant_message="Outcome.")
+                ctx = self.invoke("SessionStart", self.home)["hookSpecificOutput"]["additionalContext"]
+                self.assertIn(f"Last Request: {expected}\n", ctx)
+                self.assertNotIn("private-image-data", ctx)
+
+    def test_confirmation_reply_keeps_only_answers(self):
+        self.install()
+        transcript = self.home / "choices.jsonl"
+        reply = ("<send_user_message_question_reply>\n" + json.dumps([
+            {"answer": "Install both", "question": "internal question", "questionItemId": "q1"},
+            {"answer": "Do not commit", "questionItemId": "q2"},
+        ]) + "\n</send_user_message_question_reply>")
+        for record in [
+            {"type": "event_msg", "payload": {"type": "user_message", "message": reply}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": reply}]}},
+        ]:
+            transcript.write_text(json.dumps(record) + "\n")
+            self.invoke("Stop", self.home, transcript_path=str(transcript), last_assistant_message="Done")
+            ctx = self.invoke("SessionStart", self.home)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("Last Request: Install both\nDo not commit\n- Last Outcome:", ctx)
+            self.assertNotIn("questionItemId", ctx)
+
+    def test_isolated_new_repos(self):
+        self.install()
         one, two = self.home / "foo.bar", self.home / "foo-bar"
         one.mkdir()
         two.mkdir()
         self.invoke("Stop", one, last_assistant_message="only in first")
         self.assertIn("only in first", str(self.invoke("SessionStart", one)))
         self.assertNotIn("only in first", str(self.invoke("SessionStart", two)))
+
+    def test_codex_response_item_user_prompt_and_ephemeral_skip(self):
+        self.install(target="--all")
+        repo = self.home / "proj-prompt"
+        repo.mkdir()
+        (repo / ".git").mkdir()
+
+        transcript = self.home / "rollout-0180.jsonl"
+        records = [
+            {"type": "session_meta", "payload": {"source": "vscode"}},
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "# AGENTS.md instructions\n<INSTRUCTIONS>ignore</INSTRUCTIONS>"},
+                        {"type": "input_text", "text": "<environment_context><cwd>/tmp</cwd></environment_context>"},
+                    ],
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Review repo memory layout"}],
+                },
+            },
+        ]
+        transcript.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+        self.invoke("Stop", repo, transcript_path=str(transcript), last_assistant_message="Reviewed layout.")
+        lookup = subprocess.check_output([*shlex.split(self.command("SessionStart")), str(repo)],
+                                         env=self.env, text=True)
+        store = Path(next(line.split("directory: ", 1)[1] for line in lookup.splitlines()
+                          if line.startswith("Rolling HANDOFF"))).parent
+        last_text = (store / "handoff/LAST_SESSION.md").read_text()
+        self.assertIn("Last Request: Review repo memory layout", last_text)
+        self.assertNotIn("AGENTS.md instructions", last_text)
+        self.assertNotIn("environment_context", last_text)
+        meta = json.loads((store / ".meta.json").read_text())
+        self.assertEqual(meta["repo_root"], str(repo.resolve()))
+
+        # Subagent session_meta source must be ignored
+        sub_transcript = self.home / "rollout-sub.jsonl"
+        sub_transcript.write_text(json.dumps({"type": "session_meta", "payload": {"source": "subagent"}}) + "\n")
+        self.invoke("Stop", repo, transcript_path=str(sub_transcript), last_assistant_message="Worker output")
+        self.assertNotIn("Worker output", (store / "handoff/LAST_SESSION.md").read_text())
+
+        # Ephemeral non-git /tmp dir is skipped, while git repo in /tmp and $HOME are not skipped
+        hook = self.home / ".gemini/config/mode-arbiter/repo_memory_hook.py"
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="ma-ephem-") as td:
+            ephem_dir = Path(td)
+            self.assertEqual(self.invoke("SessionStart", ephem_dir), {})
+            self.invoke("Stop", ephem_dir, last_assistant_message="should not persist")
+            agy_res = run_hook(
+                hook,
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "ephem-test",
+                    "cwd": str(ephem_dir),
+                    "invocationNum": 0,
+                    "artifactDirectoryPath": str(self.home / "ephem-art"),
+                    "lastUserInput": "<USER_REQUEST>hi</USER_REQUEST>",
+                },
+                self.home,
+            )
+            self.assertEqual(agy_res, {})
+
+            git_tmp = ephem_dir / "real-repo"
+            git_tmp.mkdir()
+            (git_tmp / ".git").mkdir()
+            self.assertIn("Rolling HANDOFF", self.invoke("SessionStart", git_tmp)["hookSpecificOutput"]["additionalContext"])
+
+        self.assertIn("Rolling HANDOFF", self.invoke("SessionStart", self.home)["hookSpecificOutput"]["additionalContext"])
+
+    def test_git_worktree_sharing_and_isolation(self):
+        self.install(target="--all")
+        main_repo = self.home / "main-repo"
+        (main_repo / ".git/worktrees/feat").mkdir(parents=True)
+        (main_repo / ".git/worktrees/feat/commondir").write_text("../..\n", encoding="utf-8")
+
+        wt = self.home / "main-repo-feat"
+        wt.mkdir()
+        (wt / ".git").write_text(f"gitdir: {main_repo / '.git/worktrees/feat'}\n", encoding="utf-8")
+
+        main_lookup = subprocess.check_output([*shlex.split(self.command("SessionStart")), str(main_repo)],
+                                              env=self.env, text=True)
+        wt_lookup = subprocess.check_output([*shlex.split(self.command("SessionStart")), str(wt)],
+                                            env=self.env, text=True)
+        main_mem = Path(next(line.split("directory: ", 1)[1] for line in main_lookup.splitlines()
+                             if line.startswith("Durable MEMORY")))
+        wt_mem = Path(next(line.split("directory: ", 1)[1] for line in wt_lookup.splitlines()
+                           if line.startswith("Durable MEMORY")))
+        main_handoff = Path(next(line.split("directory: ", 1)[1] for line in main_lookup.splitlines()
+                                 if line.startswith("Rolling HANDOFF")))
+        wt_handoff = Path(next(line.split("directory: ", 1)[1] for line in wt_lookup.splitlines()
+                               if line.startswith("Rolling HANDOFF")))
+
+        self.assertEqual(main_mem, wt_mem)
+        self.assertEqual(main_handoff, main_mem.parent / "handoff")
+        wt_hash8 = hashlib.sha256(os.fsencode(wt.resolve())).hexdigest()[:8]
+        self.assertEqual(wt_handoff, main_mem.parent / "worktrees" / f"main-repo-feat-{wt_hash8}")
+        self.assertIn(f"(worktree of {main_repo.resolve()})", wt_lookup)
+
+        # Read-only lookup must not create .meta.json
+        self.assertFalse((main_mem.parent / ".meta.json").exists())
+
+        # Shared memory/MEMORY.md + isolated handoff/ vs worktrees/...
+        main_mem.mkdir(parents=True)
+        (main_mem / "MEMORY.md").write_text("Shared repo convention.", encoding="utf-8")
+        main_handoff.mkdir(parents=True)
+        (main_handoff / "HANDOFF.md").write_text("Main checkout progress.", encoding="utf-8")
+        self.invoke("Stop", wt, last_assistant_message="Worktree finished step 1.")
+        wt_handoff.joinpath("HANDOFF.md").write_text("Worktree branch progress.", encoding="utf-8")
+
+        self.assertTrue((main_mem.parent / ".meta.json").is_file())
+        wt_meta = json.loads((wt_handoff / ".meta.json").read_text())
+        self.assertEqual(wt_meta["worktree_root"], str(wt.resolve()))
+        self.assertEqual(wt_meta["common_repo_root"], str(main_repo.resolve()))
+
+        wt_ctx = self.invoke("SessionStart", wt)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Shared repo convention.", wt_ctx)
+        self.assertIn("Worktree branch progress.", wt_ctx)
+        self.assertNotIn("Main checkout progress.", wt_ctx)
+
+        hook = self.home / ".gemini/config/mode-arbiter/repo_memory_hook.py"
+        art = self.home / "wt-session"
+        msg = run_hook(
+            hook,
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "wt-conv",
+                "cwd": str(wt),
+                "invocationNum": 0,
+                "artifactDirectoryPath": str(art),
+                "lastUserInput": "<USER_REQUEST>Work in worktree</USER_REQUEST>",
+            },
+            self.home,
+        )["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn(f"Common Repo Root: `{main_repo.resolve()}`", msg)
+        self.assertIn("Shared repo convention.", msg)
+        self.assertIn("Worktree branch progress.", msg)
+        self.assertNotIn("Main checkout progress.", msg)
+
+    def test_cross_turn_silent_overwrite_protection(self):
+        self.install(target="--all")
+        repo = self.home / "concurrent-repo"
+        repo.mkdir()
+        (repo / ".git").mkdir()
+
+        lookup = subprocess.check_output([*shlex.split(self.command("SessionStart")), str(repo)],
+                                         env=self.env, text=True)
+        handoff_dir = Path(next(line.split("directory: ", 1)[1] for line in lookup.splitlines()
+                                if line.startswith("Rolling HANDOFF")))
+        handoff_file = handoff_dir / "HANDOFF.md"
+        h1 = b"H1: initial checkpoint\n"
+        h2 = b"H2: codex updated checkpoint\n"
+        h3 = b"H3: blind agy write\n"
+        h4 = b"H4: codex second update\n"
+        h5 = b"H5: patched agy edit\n"
+
+        handoff_dir.mkdir(parents=True)
+        handoff_file.write_bytes(h1)
+
+        hook = self.home / ".gemini/config/mode-arbiter/repo_memory_hook.py"
+        art = self.home / "agy-concurrent-session"
+        mirror = art / "scratch/repo-memory"
+        base_payload = {
+            "cwd": str(repo),
+            "conversationId": "conv-concurrent",
+            "artifactDirectoryPath": str(art),
+            "lastUserInput": "<USER_REQUEST>Continue work</USER_REQUEST>",
+        }
+
+        # Turn 1 PreInvocation pulls H1
+        r1 = run_hook(hook, dict(base_payload, hookEventName="PreInvocation", invocationNum=0), self.home)
+        self.assertIn("H1: initial checkpoint", r1["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Codex updates canonical to H2 between turns
+        handoff_file.write_bytes(h2)
+
+        # Turn 2 PreInvocation pulls H2 and emits <repo_memory_update>
+        r2 = run_hook(hook, dict(base_payload, hookEventName="PreInvocation", invocationNum=0), self.home)
+        upd2 = r2["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("<repo_memory_update>", upd2)
+        self.assertIn("`HANDOFF.md`", upd2)
+        self.assertEqual((mirror / "HANDOFF.md").read_bytes(), h2)
+
+        # Sub-case A: AGY blindly overwrites with write_file (H3) -> conflict snapshot of H2 preserved
+        (mirror / "HANDOFF.md").write_bytes(h3)
+        run_hook(
+            hook,
+            dict(
+                base_payload,
+                hookEventName="PostToolUse",
+                toolCall={"name": "write_file", "args": {"Path": str(mirror / "HANDOFF.md")}},
+            ),
+            self.home,
+        )
+        self.assertEqual(handoff_file.read_bytes(), h3)
+        h2_hash12 = hashlib.sha256(h2).hexdigest()[:12]
+        self.assertEqual((handoff_dir / f"HANDOFF.md.conflict-{h2_hash12}").read_bytes(), h2)
+
+        # Sub-case B: Codex updates canonical to H4, Turn 3 pulls H4, AGY uses edit_file (H5) -> no conflict
+        handoff_file.write_bytes(h4)
+        r3 = run_hook(hook, dict(base_payload, hookEventName="PreInvocation", invocationNum=0), self.home)
+        self.assertIn("<repo_memory_update>", r3["injectSteps"][0]["systemMessage"]["systemMessage"])
+        (mirror / "HANDOFF.md").write_bytes(h5)
+        run_hook(
+            hook,
+            dict(
+                base_payload,
+                hookEventName="PostToolUse",
+                toolCall={"name": "edit_file", "args": {"Path": str(mirror / "HANDOFF.md")}},
+            ),
+            self.home,
+        )
+        self.assertEqual(handoff_file.read_bytes(), h5)
+        h4_hash12 = hashlib.sha256(h4).hexdigest()[:12]
+        self.assertFalse((handoff_dir / f"HANDOFF.md.conflict-{h4_hash12}").exists())
+
+        # Sub-case C: Local unsynced mirror edit + external canonical update reports skipped warning cleanly
+        (mirror / "HANDOFF.md").write_bytes(b"H6-local-unsynced\n")
+        handoff_file.write_bytes(b"H6-external-canonical\n")
+        r4 = run_hook(hook, dict(base_payload, hookEventName="PreInvocation", invocationNum=0), self.home)
+        upd4 = r4["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("<repo_memory_update>", upd4)
+        self.assertIn("local unsynced mirror copy kept", upd4)
+        self.assertEqual((mirror / "HANDOFF.md").read_bytes(), b"H6-local-unsynced\n")
+
+    def test_multi_repo_switch_only_paths_and_large_transcript_and_legacy_hooks(self):
+        self.install(target="--all")
+        repo_a = self.home / "repo-a"
+        repo_b = self.home / "repo-b"
+        for repo, ho_text in ((repo_a, "Repo A handoff\n"), (repo_b, "Repo B handoff\n")):
+            (repo / ".git").mkdir(parents=True)
+            lookup = subprocess.check_output([*shlex.split(self.command("SessionStart")), str(repo)],
+                                             env=self.env, text=True)
+            ho_dir = Path(next(line.split("directory: ", 1)[1] for line in lookup.splitlines()
+                               if line.startswith("Rolling HANDOFF")))
+            ho_dir.mkdir(parents=True)
+            (ho_dir / "HANDOFF.md").write_text(ho_text, encoding="utf-8")
+            (ho_dir.parent / "memory").mkdir(parents=True, exist_ok=True)
+            (ho_dir.parent / "memory/MEMORY.md").write_text(f"{repo.name} memory\n", encoding="utf-8")
+
+        hook = self.home / ".gemini/config/mode-arbiter/repo_memory_hook.py"
+        art = self.home / "switch-session"
+        mirror = art / "scratch/repo-memory"
+        # Turn 1: repoA -> Turn 2: repoB -> Turn 3: back to repoA (must NOT emit false <repo_memory_update>)
+        r_a1 = run_hook(hook, {"hookEventName": "PreInvocation", "conversationId": "sw",
+                               "cwd": str(repo_a), "invocationNum": 0, "artifactDirectoryPath": str(art),
+                               "lastUserInput": "<USER_REQUEST>A1</USER_REQUEST>"}, self.home)
+        self.assertIn("Repo A handoff", r_a1["injectSteps"][0]["systemMessage"]["systemMessage"])
+        r_b = run_hook(hook, {"hookEventName": "PreInvocation", "conversationId": "sw",
+                              "cwd": str(repo_b), "invocationNum": 0, "artifactDirectoryPath": str(art),
+                              "lastUserInput": "<USER_REQUEST>B1</USER_REQUEST>"}, self.home)
+        self.assertIn("Repo B handoff", r_b["injectSteps"][0]["systemMessage"]["systemMessage"])
+        r_a2 = run_hook(hook, {"hookEventName": "PreInvocation", "conversationId": "sw",
+                               "cwd": str(repo_a), "invocationNum": 0, "artifactDirectoryPath": str(art),
+                               "lastUserInput": "<USER_REQUEST>A2</USER_REQUEST>"}, self.home)
+        self.assertEqual(r_a2, {})
+        manifest = json.loads((mirror / ".manifest.json").read_text())
+        ho_entry = manifest["files"]["HANDOFF.md"]
+        self.assertEqual(ho_entry["seen_sha256"], ho_entry["sha256"])
+
+        # only_paths scoping on PostToolUse: edit both HANDOFF.md & MEMORY.md, push only HANDOFF.md
+        lookup_a = subprocess.check_output([*shlex.split(self.command("SessionStart")), str(repo_a)],
+                                           env=self.env, text=True)
+        store_a = Path(next(line.split("directory: ", 1)[1] for line in lookup_a.splitlines()
+                            if line.startswith("Rolling HANDOFF"))).parent
+        (mirror / "HANDOFF.md").write_text("Repo A handoff updated\n", encoding="utf-8")
+        (mirror / "MEMORY.md").write_text("Repo A memory deferred\n", encoding="utf-8")
+        run_hook(hook, {"hookEventName": "PostToolUse", "conversationId": "sw", "cwd": str(repo_a),
+                        "artifactDirectoryPath": str(art),
+                        "toolCall": {"name": "write_file", "args": {"Path": str(mirror / "HANDOFF.md")}}},
+                 self.home)
+        self.assertEqual((store_a / "handoff/HANDOFF.md").read_text(), "Repo A handoff updated\n")
+        self.assertEqual((store_a / "memory/MEMORY.md").read_text(), "repo-a memory\n")
+        run_hook(hook, {"hookEventName": "Stop", "conversationId": "sw", "cwd": str(repo_a),
+                        "artifactDirectoryPath": str(art), "lastUserInput": "<USER_REQUEST>A2</USER_REQUEST>"},
+                 self.home)
+        self.assertEqual((store_a / "memory/MEMORY.md").read_text(), "Repo A memory deferred\n")
+
+        # >4 MB transcript seek + session_meta in first 16 lines + string content + synthetic event_msg
+        big_log = self.home / "big-rollout.jsonl"
+        filler = json.dumps({"type": "event_msg", "payload": {"type": "token_count", "pad": "x" * 2048}}) + "\n"
+        with big_log.open("w", encoding="utf-8") as fh:
+            fh.write("\n")
+            fh.write(json.dumps({"type": "session_meta", "payload": {"source": "cli"}}) + "\n")
+            for _ in range(2150):
+                fh.write(filler)
+            fh.write(json.dumps({"type": "response_item", "payload": {
+                "type": "message", "role": "user", "content": "Tail string prompt"
+            }}) + "\n")
+            fh.write(json.dumps({"type": "event_msg", "payload": {
+                "type": "user_message", "message": "<environment_context>ignore</environment_context>"
+            }}) + "\n")
+        self.invoke("Stop", repo_a, transcript_path=str(big_log), last_assistant_message="Big log handled.")
+        self.assertIn("Last Request: Tail string prompt", (store_a / "handoff/LAST_SESSION.md").read_text())
+
+        big_sub = self.home / "big-sub.jsonl"
+        with big_sub.open("w", encoding="utf-8") as fh:
+            fh.write("\n\n")
+            fh.write(json.dumps({"type": "session_meta", "payload": {"source": {"subagent": "review"}}}) + "\n")
+            for _ in range(2150):
+                fh.write(filler)
+        self.invoke("Stop", repo_a, transcript_path=str(big_sub), last_assistant_message="Subagent ignored.")
+        self.assertNotIn("Subagent ignored.", (store_a / "handoff/LAST_SESSION.md").read_text())
+
+        # Legacy /codex-repo-memory/bridge.py hooks in hooks.json replaced even without AGENTS.md match
+        legacy_cmd = "/opt/homebrew/bin/python3 -E -s /Users/example/.local/share/codex-repo-memory/bridge.py"
+        self.agents.write_text("# Custom user instructions only\n", encoding="utf-8")
+        self.hooks.write_text(json.dumps({"hooks": {
+            ev: [{"hooks": [{"type": "command", "command": legacy_cmd, "timeout": 15}]}]
+            for ev in ("SessionStart", "Stop")
+        }}))
+        self.install()
+        self.assertNotIn("codex-repo-memory", self.hooks.read_text())
+        self.assertEqual(self.hooks.read_text().count("bridge.py"), 2)
 
     def test_shared_memory_round_trip(self):
         self.install(target="--all")
@@ -175,8 +594,8 @@ class CodexInstall(unittest.TestCase):
                                          env=self.env, text=True)
         store = Path(next(line.split("directory: ", 1)[1] for line in lookup.splitlines()
                           if line.startswith("Rolling HANDOFF"))).parent
-        self.assertEqual(store.parent, self.home / ".gemini/repo-memory")
-        last = store / "agy-handoff/LAST_SESSION.md"
+        self.assertEqual(store.parent, self.home / ".local/share/mode-arbiter/repo-memory")
+        last = store / "handoff/LAST_SESSION.md"
         start = self.invoke("SessionStart", subdir)["hookSpecificOutput"]
         self.assertEqual(start["hookEventName"], "SessionStart")
         self.assertEqual(lookup.strip(), start["additionalContext"])
@@ -219,7 +638,35 @@ class CodexInstall(unittest.TestCase):
             self.assertIn(detail, context)
         self.install("--uninstall")
         self.assertTrue(last.exists())
+        self.assertFalse((self.codex / "mode-arbiter").exists())
         self.assertEqual(subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"]), b"")
+
+    def test_uninstall_cleans_pycache_and_malformed_content_guard(self):
+        self.install()
+        repo = self.home / "malformed-repo"
+        (repo / ".git").mkdir(parents=True)
+        self.invoke("SessionStart", repo)
+        self.assertTrue((self.codex / "mode-arbiter/__pycache__").is_dir())
+
+        transcript = self.home / "malformed.jsonl"
+        rows = [
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": 123}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": True}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": {"text": "bad"}}},
+        ]
+        transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        self.invoke("Stop", repo, transcript_path=str(transcript), last_assistant_message="Handled safely.")
+
+        lookup = subprocess.check_output([*shlex.split(self.command("SessionStart")), str(repo)],
+                                         env=self.env, text=True)
+        store = Path(next(line.split("directory: ", 1)[1] for line in lookup.splitlines()
+                          if line.startswith("Rolling HANDOFF"))).parent
+        last_text = (store / "handoff/LAST_SESSION.md").read_text()
+        self.assertIn("Handled safely.", last_text)
+        self.assertIn("- Last Request: \n", last_text)
+
+        self.install("--uninstall")
+        self.assertFalse((self.codex / "mode-arbiter").exists())
 
 
 if __name__ == "__main__":

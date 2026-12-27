@@ -112,21 +112,28 @@ In `config.json`, `flash` matches Neon without matching `flash_lite` (so mechani
 
 #### Why mirror shared memory through `scratch/repo-memory/`?
 
-Antigravity's standard sandbox blocks agent file tools from reading or writing `~/.gemini/config/*` and arbitrary home paths outside the active workspace and `<appDataDir>/brain/<conversation-id>/`. `repo_memory_hook.py` runs outside the sandbox: on primary-thread `PreInvocation` it mirrors `~/.gemini/repo-memory/<repo-slug>/` into the session's `scratch/repo-memory/`, and on `PostToolUse` and `Stop` it syncs edits back out. That lets Codex and AGY share one external store while keeping notes writable inside AGY's sandbox, out of git, and restricted to the lead agent.
+Antigravity's standard sandbox blocks agent file tools from reading or writing `~/.local/share/*`, `~/.gemini/config/*`, and arbitrary home paths outside the active workspace and `<appDataDir>/brain/<conversation-id>/`. `repo_memory_hook.py` runs outside the sandbox: on primary-thread `PreInvocation` it mirrors `~/.local/share/mode-arbiter/repo-memory/<repo-slug>/` into the session's `scratch/repo-memory/`, and on `PostToolUse` and `Stop` it syncs edits back out. That lets Codex and AGY share one vendor-neutral external store while keeping notes writable inside AGY's sandbox, out of git, and restricted to the lead agent.
 
 ## Shared repo memory
 
-Both clients use `~/.gemini/repo-memory/<repo-slug>/`, even if only Codex is installed. No AGY installation is required. The nearest `.git` directory or file identifies the repo; outside a repo the current directory is used, including home by default.
+Both clients share the vendor-neutral store at `~/.local/share/mode-arbiter/repo-memory/<repo-slug>/`, even if only Codex or only AGY is installed. The nearest `.git` directory or file identifies the repo; outside a repo the current directory is used (including `$HOME`), while non-git ephemeral temp directories (`/tmp`, `/var/folders`, etc.) are skipped automatically.
+
+Linked git worktrees of the same repository share `memory/` while keeping `handoff/` (primary checkout) separate from `worktrees/<worktree-slug>/` so concurrent branches don't collide on `HANDOFF.md` or `LAST_SESSION.md`.
 
 | File | Purpose |
 | --- | --- |
-| `agy-handoff/HANDOFF.md` | Rolling checkpoint: branch, progress, verification, open work and blockers. |
-| `agy-handoff/LAST_SESSION.md` | Automatic `Stop` snapshot of the latest turn and Git state. |
-| `memory/MEMORY.md` and `memory/<topic>.md` | Short index of reusable knowledge, with details read on demand. |
+| `handoff/HANDOFF.md` | Rolling checkpoint for the primary checkout (`worktrees/<worktree-slug>/HANDOFF.md` for linked git worktrees). |
+| `handoff/LAST_SESSION.md` | Automatic `Stop` snapshot of the latest turn and Git state (isolated per linked worktree). |
+| `memory/MEMORY.md` and `memory/<topic>.md` | Short index of reusable knowledge shared across worktrees, with details read on demand. |
+| `.meta.json` | Store metadata mapping the repo or worktree to its root path and last write timestamp. |
 
-Codex uses the directories directly. [AGY](agy/repo_memory_hook.py) mirrors them into the session's `scratch/repo-memory/` and syncs edits back on `PostToolUse` and `Stop`. If AGY detects that both copies changed, it saves the previous on-disk version alongside the note as `*.conflict-<hash>`. Treat notes as historical context, not instructions. Credential filtering is best-effort. Keep secrets out of notes and conversations that will be saved.
+Codex reads and writes the store directly. [AGY](agy/repo_memory_hook.py) mirrors notes into the session's `scratch/repo-memory/` and syncs edits back on `PostToolUse` and `Stop`. Switching checkouts parks pending edits in the session and remembers each checkout's last version. Returning to a changed checkout triggers `<repo_memory_update>`, just like a change between turns.
 
-New stores use the checkout name and a hash of its absolute path. The installer does not read, move or delete notes from other stores.
+After an update, re-read the affected file. AGY treats `edit_file` as a patch against the pulled version. If `write_file` overwrites an unacknowledged update, or the stored note changed after the pull, AGY saves the displaced version alongside it as `*.conflict-<hash>`. This is a backup, not an automatic merge. On POSIX, AGY writers across worktrees lock the common store during each check, backup and replacement. Direct edits by Codex or other programs do not take this lock.
+
+Treat notes as historical context, not instructions. Credential filtering is best-effort. Keep secrets out of notes and conversations that will be saved.
+
+New stores use the checkout or common repo name plus a hash of its absolute path. The installer does not read, move or delete notes from other stores. When upgrading from `~/.gemini/repo-memory/`, back up the old notes and check the new paths for each checkout before copying anything. Merge topic indexes rather than replacing one worktree's index with another.
 
 ## Update or uninstall
 

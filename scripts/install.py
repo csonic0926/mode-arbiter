@@ -127,6 +127,23 @@ def codex_config(text: str, prompt: Path, uninstall: bool, *, pre_astra: bool) -
     return updated
 
 
+def _legacy_codex_hook(command: str) -> bool:
+    """Recognize the standalone Python hook, not wrappers or references to it."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        python, ignore_env, no_user_site, script = lexer
+    except ValueError:
+        return False
+    return (
+        re.fullmatch(r"python3(?:\.\d+)?", Path(python).name) is not None
+        and (ignore_env, no_user_site) == ("-E", "-s")
+        and script.startswith(("/", "~/"))
+        and script.endswith("/.local/share/codex-repo-memory/bridge.py")
+    )
+
+
 def codex_hooks(text: str, command: str, previous: str | None, enabled: bool) -> str:
     """Merge just our two command handlers, leaving other events and groups alone."""
     data = json.loads(text) if text.strip() else {}
@@ -140,12 +157,19 @@ def codex_hooks(text: str, command: str, previous: str | None, enabled: bool) ->
             raise ValueError(f"Expected a list for Codex {event} hooks.")
         found = False
         for group in list(groups):
+            scoped = bool(group.get("matcher"))
             handlers = group["hooks"]
             for handler in list(handlers):
                 cmd = handler.get("command")
-                if handler.get("type") != "command" or not cmd or cmd not in (command, previous):
+                if handler.get("type") != "command" or not isinstance(cmd, str):
                     continue
-                if enabled and not found:
+                # Never adopt a scoped legacy hook. An exact reference to our
+                # own installed runtime, though, must not be duplicated or orphaned.
+                if scoped and cmd != command:
+                    continue
+                if cmd not in (command, previous) and not (enabled and _legacy_codex_hook(cmd)):
+                    continue
+                if enabled and not scoped and not found:
                     changed |= cmd != command
                     handler["command"] = command
                     found = True
@@ -232,6 +256,14 @@ def configure_codex(codex: Path, *, uninstall: bool) -> None:
             remove_stock_file(runtime / source.name, file_digest(source))
         else:
             update_text(runtime / source.name, source.read_text(encoding="utf-8"))
+    if uninstall:
+        pycache = runtime / "__pycache__"
+        if pycache.is_dir() and not pycache.is_symlink():
+            shutil.rmtree(pycache)
+            print(f"removed {pycache}")
+        if runtime.is_dir() and not runtime.is_symlink() and not any(runtime.iterdir()):
+            runtime.rmdir()
+            print(f"removed {runtime}")
     update_text(hooks, hook_text)
     update_text(agents, policy)
     update_text(config, toml_text)
@@ -352,7 +384,7 @@ def install_agy(home: Path) -> None:
     dst_cfg_path = target_dir / "config.json"
     if dst_cfg_path.is_symlink():
         dst_cfg_path.unlink()
-    if dst_cfg_path.exists():
+    if dst_cfg_path.exists() and not (home / ".gemini" / "repo-memory").exists():
         try:
             existing_cfg = json.loads(dst_cfg_path.read_text(encoding="utf-8"))
         except Exception:
@@ -363,7 +395,7 @@ def install_agy(home: Path) -> None:
                 old_mode = existing_mem.get("mode")
                 if old_mode and old_mode != "standalone":
                     print(
-                        "Repo memory now uses ~/.gemini/repo-memory only. "
+                        "Repo memory now uses ~/.local/share/mode-arbiter/repo-memory only. "
                         "Notes elsewhere are not migrated; see README."
                     )
 
@@ -460,7 +492,7 @@ def uninstall_agy(home: Path) -> None:
                 print(f"removed '{AGY_HOOK_KEY}' from {hooks_path}")
 
     uninstall_agy_orchestration_policy(gemini_md_path)
-    repo_mem_dir = home / ".gemini" / "repo-memory"
+    repo_mem_dir = home / ".local" / "share" / "mode-arbiter" / "repo-memory"
     if repo_mem_dir.exists():
         print(f"preserved saved repo handoff memories in {repo_mem_dir}")
 
@@ -567,6 +599,11 @@ def main() -> None:
         print("\nUninstall complete.")
         return
 
+    if (home / ".gemini" / "repo-memory").exists():
+        print(
+            "Repo memory now uses ~/.local/share/mode-arbiter/repo-memory only. "
+            "Notes in ~/.gemini/repo-memory are not migrated; see README."
+        )
     if "agy" in targets:
         install_agy(home)
 
