@@ -20,9 +20,9 @@ cd mode-arbiter
 ./install.sh --codex
 ```
 
-The installer targets `$CODEX_HOME` (default `~/.codex`). It sets `model_instructions_file` in `config.toml`, manages a marked block in `AGENTS.md`, and merges two commands into `hooks.json`. It leaves your model and reasoning effort unchanged.
+The installer targets `$CODEX_HOME` (default `~/.codex`). It sets `model_instructions_file` in `config.toml`, manages a marked block in `AGENTS.md`, and merges three lifecycle commands into `hooks.json` (`SessionStart`, `UserPromptSubmit`, and `Stop`). It leaves your model and reasoning effort unchanged.
 
-Start a new Codex session and open [`/hooks`](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks) to review and trust `SessionStart` and `Stop`. **The hooks save excerpts of your last request and reply locally** and bring them into the next session for that repo. See [shared repo memory](#shared-repo-memory) for storage details.
+Start a new Codex session and open [`/hooks`](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks) to review and trust `SessionStart`, `UserPromptSubmit`, and `Stop`. `SessionStart` also runs after compaction; `UserPromptSubmit` refreshes the injected repo snapshot only when the durable notes changed (not on every automatic LAST_SESSION write), so long sessions do not keep a stale memory block. **The hooks save excerpts of your last request and reply locally** and bring them into the next session for that repo. See [shared repo memory](#shared-repo-memory) for storage details.
 
 ### Design notes for the next AI
 
@@ -125,9 +125,10 @@ Linked git worktrees of the same repository share `memory/` while keeping `hando
 | `handoff/HANDOFF.md` | Rolling checkpoint for the primary checkout (`worktrees/<worktree-slug>/HANDOFF.md` for linked git worktrees). |
 | `handoff/LAST_SESSION.md` | Automatic `Stop` snapshot of the latest turn and Git state (isolated per linked worktree). |
 | `memory/MEMORY.md` and `memory/<topic>.md` | Short index of reusable knowledge shared across worktrees, with details read on demand. |
+| `memory/CRITICAL.md` | Small, automatically injected set of non-negotiable player/domain invariants. |
 | `.meta.json` | Store metadata mapping the repo or worktree to its root path and last write timestamp. |
 
-Codex reads and writes the store directly. [AGY](agy/repo_memory_hook.py) mirrors notes into the session's `scratch/repo-memory/` and syncs edits back on `PostToolUse` and `Stop`. Switching checkouts parks pending edits in the session and remembers each checkout's last version. Returning to a changed checkout triggers `<repo_memory_update>`, just like a change between turns.
+Codex reads and writes the store directly. It injects `CRITICAL.md` with the initial snapshot and refreshes the snapshot on a changed `MEMORY.md`/handoff/critical file at the next user prompt. [AGY](agy/repo_memory_hook.py) mirrors notes into the session's `scratch/repo-memory/` and syncs edits back on `PostToolUse` and `Stop`, including `CRITICAL.md`. Switching checkouts parks pending edits in the session and remembers each checkout's last version. Returning to a changed checkout triggers `<repo_memory_update>`, just like a change between turns.
 
 After an update, re-read the affected file. AGY treats `edit_file` as a patch against the pulled version. If `write_file` overwrites an unacknowledged update, or the stored note changed after the pull, AGY saves the displaced version alongside it as `*.conflict-<hash>`. This is a backup, not an automatic merge. On POSIX, AGY writers across worktrees lock the common store during each check, backup and replacement. Direct edits by Codex or other programs do not take this lock.
 

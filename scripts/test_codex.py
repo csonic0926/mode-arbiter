@@ -140,7 +140,7 @@ class CodexInstall(unittest.TestCase):
         self.assertTrue(self.agents.read_text().startswith("# Before\n"))
         self.assertTrue(self.agents.read_text().endswith("# After\n"))
         self.assertEqual(self.agents.read_text().count("# Delegation by attention"), 1)
-        self.assertEqual(self.hooks.read_text().count("bridge.py"), 2)
+        self.assertEqual(self.hooks.read_text().count("bridge.py"), 3)
 
     def test_does_not_silently_enable_memory_when_opt_out_requested(self):
         proc = subprocess.run([sys.executable, str(INSTALLER), "--home", str(self.home),
@@ -167,7 +167,7 @@ class CodexInstall(unittest.TestCase):
         self.install()
         groups = json.loads(self.hooks.read_text())["hooks"]["SessionStart"]
         self.assertEqual(groups[:-1], custom)
-        self.assertEqual(groups[-1], {"hooks": [{"type": "command", "command": self.command("Stop")}]})
+        self.assertEqual(groups[-1], {"hooks": [{"type": "command", "command": self.command("Stop"), "additionalContextLimit": 6000}]})
         # A matcher manually added to our own runtime must not cause duplicate
         # calls on reinstall or leave a hook to a deleted script on uninstall.
         hooks = json.loads(self.hooks.read_text())
@@ -582,7 +582,44 @@ class CodexInstall(unittest.TestCase):
         }}))
         self.install()
         self.assertNotIn("codex-repo-memory", self.hooks.read_text())
-        self.assertEqual(self.hooks.read_text().count("bridge.py"), 2)
+        self.assertEqual(self.hooks.read_text().count("bridge.py"), 3)
+
+    def test_prompt_refreshes_changed_memory_and_compaction_session_start(self):
+        self.install()
+        repo = self.home / "refresh-repo"
+        (repo / ".git").mkdir(parents=True)
+        session = "refresh-session"
+
+        start = self.invoke("SessionStart", repo, session_id=session)
+        self.assertEqual(start["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        # The unchanged prompt is deduplicated after SessionStart. Stop's rolling
+        # LAST_SESSION rewrite is intentionally not treated as a durable change.
+        self.assertEqual(self.invoke("UserPromptSubmit", repo, session_id=session, prompt="continue"), {})
+        self.invoke("Stop", repo, session_id=session, last_assistant_message="turn ended")
+        self.assertEqual(self.invoke("UserPromptSubmit", repo, session_id=session, prompt="after stop"), {})
+
+        lookup = subprocess.check_output([*shlex.split(self.command("SessionStart")), str(repo)],
+                                         env=self.env, text=True)
+        durable = Path(next(line.split("directory: ", 1)[1] for line in lookup.splitlines()
+                            if line.startswith("Durable MEMORY")))
+        critical = durable / "CRITICAL.md"
+        durable.mkdir(parents=True, exist_ok=True)
+        critical.write_text("# Critical invariants\nNever advertise an action without a public forecast.\n",
+                            encoding="utf-8")
+
+        refreshed = self.invoke("UserPromptSubmit", repo, session_id=session, prompt="next turn")
+        output = refreshed["hookSpecificOutput"]
+        self.assertEqual(output["hookEventName"], "UserPromptSubmit")
+        self.assertIn("Never advertise an action", output["additionalContext"])
+        self.assertIn("CRITICAL.md", output["additionalContext"])
+        self.assertEqual(self.invoke("UserPromptSubmit", repo, session_id=session, prompt="again"), {})
+
+        compacted = self.invoke("SessionStart", repo, session_id=session, source="compact")
+        self.assertEqual(compacted["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        self.assertIn("Never advertise an action", compacted["hookSpecificOutput"]["additionalContext"])
+
+        self.assertFalse((self.codex / "mode-arbiter/.context-state").exists())
+        self.assertTrue((self.home / ".local/share/mode-arbiter/codex-context-state").is_dir())
 
     def test_shared_memory_round_trip(self):
         self.install(target="--all")
@@ -621,8 +658,12 @@ class CodexInstall(unittest.TestCase):
         art = self.home / "session"
         payload = {"cwd": str(repo), "conversationId": "test", "artifactDirectoryPath": str(art),
                    "lastUserInput": "<USER_REQUEST>AGY request</USER_REQUEST>"}
+        critical = store / "memory/CRITICAL.md"
+        critical.parent.mkdir(parents=True, exist_ok=True)
+        critical.write_text("# Critical invariants\nNever hide the current decision constraint.\n", encoding="utf-8")
         msg = run_hook(hook, payload, self.home)["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("Checkout fixed.", msg)
+        self.assertIn("Never hide the current decision constraint.", msg)
         mirror = art / "scratch/repo-memory"
         (mirror / "MEMORY.md").write_text("Use the test fixture.")
         (mirror / "HANDOFF.md").write_text("Next: test receipts.")

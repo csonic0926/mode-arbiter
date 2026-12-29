@@ -31,6 +31,8 @@ CODEX_END = "<!-- END MODE-ARBITER CODEX -->"
 CODEX_BLOCK_RE = re.compile(rf"{CODEX_BEGIN}.*?{CODEX_END}\n?", re.DOTALL)
 BRIDGE_EXAMPLE = "python3 -E -s ~/.codex/mode-arbiter/bridge.py"
 BRIDGE_COMMAND = r""".+? -E -s .+?/bridge\.py['"]?"""
+CODEX_HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop")
+CODEX_CONTEXT_LIMITS = {"SessionStart": 6000, "UserPromptSubmit": 6000}
 
 AGY_HOOK_KEY = "mode-arbiter"
 AGY_HOOK_COMMAND = "python3 ~/.gemini/config/mode-arbiter/mode_arbiter_hook.py"
@@ -145,13 +147,13 @@ def _legacy_codex_hook(command: str) -> bool:
 
 
 def codex_hooks(text: str, command: str, previous: str | None, enabled: bool) -> str:
-    """Merge just our two command handlers, leaving other events and groups alone."""
+    """Merge our memory lifecycle handlers, leaving other events and groups alone."""
     data = json.loads(text) if text.strip() else {}
     if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
         raise ValueError("Expected an object with a 'hooks' map in Codex hooks.json.")
     hooks = data.get("hooks", {})
     changed = False
-    for event in ("SessionStart", "Stop"):
+    for event in CODEX_HOOK_EVENTS:
         groups = hooks.get(event, [])
         if not isinstance(groups, list):
             raise ValueError(f"Expected a list for Codex {event} hooks.")
@@ -172,6 +174,10 @@ def codex_hooks(text: str, command: str, previous: str | None, enabled: bool) ->
                 if enabled and not scoped and not found:
                     changed |= cmd != command
                     handler["command"] = command
+                    limit = CODEX_CONTEXT_LIMITS.get(event)
+                    if limit is not None and handler.get("additionalContextLimit") != limit:
+                        handler["additionalContextLimit"] = limit
+                        changed = True
                     found = True
                 else:
                     handlers.remove(handler)
@@ -179,7 +185,10 @@ def codex_hooks(text: str, command: str, previous: str | None, enabled: bool) ->
                     if not handlers:
                         groups.remove(group)
         if enabled and not found:
-            groups.append({"hooks": [{"type": "command", "command": command, "timeout": 15}]})
+            handler = {"type": "command", "command": command, "timeout": 15}
+            if event in CODEX_CONTEXT_LIMITS:
+                handler["additionalContextLimit"] = CODEX_CONTEXT_LIMITS[event]
+            groups.append({"hooks": [handler]})
             changed = True
         if groups:
             hooks[event] = groups
@@ -268,7 +277,7 @@ def configure_codex(codex: Path, *, uninstall: bool) -> None:
     update_text(agents, policy)
     update_text(config, toml_text)
     if not uninstall:
-        print("Review the SessionStart and Stop commands in Codex with /hooks.")
+        print("Review the SessionStart, UserPromptSubmit and Stop commands in Codex with /hooks.")
 
 
 # ---------------------------------------------------------------------------

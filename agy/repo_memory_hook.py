@@ -50,6 +50,7 @@ MANIFEST_NAME = ".manifest.json"
 HANDOFF_NAME = "HANDOFF.md"
 LAST_SESSION_NAME = "LAST_SESSION.md"
 MEMORY_INDEX_NAME = "MEMORY.md"
+CRITICAL_NAME = "CRITICAL.md"
 
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 INTERACTIVE_ENVELOPE_RE = re.compile(
@@ -615,12 +616,16 @@ def build_injection_message(
     max_handoff_lines = int(mem_cfg.get("max_handoff_lines") or 60)
 
     mem_file = (mirror_dir / MEMORY_INDEX_NAME) if mirror_dir else (durable_dir / MEMORY_INDEX_NAME)
+    critical_file = (mirror_dir / CRITICAL_NAME) if mirror_dir else (durable_dir / CRITICAL_NAME)
     handoff_file = (mirror_dir / HANDOFF_NAME) if mirror_dir else (handoff_dir / HANDOFF_NAME)
     last_sess_file = (
         (mirror_dir / LAST_SESSION_NAME) if mirror_dir else (handoff_dir / LAST_SESSION_NAME)
     )
 
     mem_text = mem_file.read_text(encoding="utf-8", errors="replace") if mem_file.is_file() else ""
+    critical_text = (
+        critical_file.read_text(encoding="utf-8", errors="replace") if critical_file.is_file() else ""
+    )
     handoff_text = (
         handoff_file.read_text(encoding="utf-8", errors="replace") if handoff_file.is_file() else ""
     )
@@ -652,6 +657,12 @@ def build_injection_message(
         parts.append(
             "## Rolling Task Handoff (HANDOFF.md)\n"
             + cap_lines(handoff_text, max_handoff_lines, 4000, str(work_dir / HANDOFF_NAME))
+        )
+
+    if critical_text.strip():
+        parts.append(
+            f"## Critical Invariants (CRITICAL.md)\n"
+            + cap_lines(critical_text, 45, 3600, str(topic_dir / CRITICAL_NAME))
         )
 
     if last_sess_text.strip():
