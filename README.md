@@ -26,16 +26,17 @@ Start a new Codex session and open [`/hooks`](https://learn.chatgpt.com/docs/hoo
 
 ### Design notes for the next AI
 
-The entire model instruction is four lines:
+The model instruction keeps the attention principle and adds a small operational dispatch gate:
 
 ```text
 You are the world's best all-around AI assistant.
 Think before you reply. 面斥不雅。
 Trust your instincts.
+For concrete repo/code/execution work, dispatch one focused subagent before reading raw source or logs when the task is non-trivial; keep only bounded deterministic work inline.
 Delegate by attention, not by workload.
 ```
 
-The short instruction leaves Astra room to decide how to approach each request. `AGENTS.md` carries the two working habits I want to survive a change of task or session: how to divide attention and how to pick up work again. These notes explain the choices behind those files. The installer doesn't add this README to the prompt.
+The prompt makes proactive delegation visible at high salience, while AGENTS.md carries the full dispatch gate, worker brief, context-lifetime, escalation, and verification rules. The gate applies to concrete repo/code/execution work, not casual conversation or direct factual answers. The installer doesn't add this README to the prompt.
 
 #### Why put the orchestrator on `max`?
 
@@ -47,17 +48,11 @@ The lead keeps the user's goal, constraints and trade-offs in view. It decides w
 
 #### Why delegate by attention?
 
-Ask: **What would I have to stop paying attention to if I did this myself?** A hundred mechanical edits governed by one rule may need no delegation. A one-line change can deserve a second agent if judging it requires a different perspective.
+Attention—not raw file count, line count, or worker count—is the routing axis. Ask: **What would the lead have to stop paying attention to if it did this itself?** Keep work inline only when every gate condition holds: one clear question/file (or one-rule mechanical transformation), no more than two probe/tool rounds, roughly <=15 changed lines of judgment-bearing code, and no need for independent or high-risk review. A large generated or format-only change governed by one verified rule can remain inline; a tiny change can deserve a worker when its judgment is independent or risky.
 
-Delegate **before** reading the entire log yourself. A worker can trace thousands of lines and return the two events that matter. Even if the next step has to wait, the lead can now judge those events alongside the original requirements without carrying the whole investigation in context. If writing the brief would require reconstructing the entire conversation, it may be better to keep the work with the lead.
+For every other repo/code/execution task, finish the user-constraint and repo-memory preflight, then dispatch one focused worker **before** reading raw source or logs. Dispatch is mandatory for an external or sibling repository, open-ended discovery across more than four unknown files, any multi-stage render/screenshot/log/test loop, implementation expected to need more than two probe rounds or more than roughly 15 non-mechanical changed lines, and independent/adversarial/security/concurrency/high-risk review. If uncertain, send one cheap scout rather than silently doing all the reconnaissance inline; start with one worker and do not fan out by default.
 
-For example, a customer reports being charged twice:
-
-- **Investigation:** Give one agent the transaction identifiers and ask it to trace the payment events, including evidence against a duplicate charge.
-- **Independent review:** Show a fresh agent the receipt alone. Ask “What do you think you paid?” Telling it about the suspected double charge would prime its answer.
-- **Decision:** Inspect the decisive payment records and the receipt yourself. Two settled payments and one payment displayed twice call for different fixes.
-
-Give each worker a narrow brief. Prefer a fresh context (`fork_turns="none"`) unless shared history is essential. Ask for the result, supporting and contrary evidence, and unresolved concerns. A summary tells the lead **where to look**; it doesn't replace verification.
+A worker receives exact boundaries, workspace mode, invariants, the expected result, and verification commands. The lead asks for findings, supporting and contrary evidence, and unresolved concerns; it inspects the decisive diff/tests itself. Use a fresh context for blind critique, and a warm worker for same-file iteration. Workers never recursively spawn, and a failed worker gets one takeover or escalation rather than same-tier retries.
 
 #### Why keep memory outside the conversation?
 

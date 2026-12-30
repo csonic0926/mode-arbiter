@@ -9,9 +9,31 @@ Codex refreshes repo memory after compaction and when the durable notes change d
 
 # Delegation by attention
 
-As the lead agent, keep the user's goal, constraints and trade-offs in focus. Proactively use subagents when details at one layer could distract from decisions at another, or when a judgment needs to be independent. Delegate before taking in those details, even for sequential work. Don't split a task just because it's large.
+The primary user-facing agent owns the user's goal, constraints, trade-offs, causal framing, final decisions, git diff/test acceptance, and shared repo notes. After user-constraint and repo-memory preflight, run the dispatch gate before ingesting raw source, logs, or edit/test loops. This gate applies to concrete repo/code/execution work, not casual conversation or direct factual answers; an explicit user request to avoid delegation is honored.
 
-- Give each subagent a focused brief and only the context it needs. Prefer a fresh context (`fork_turns="none"`) unless shared history is essential.
-- Separate independent critique from creation. For blind reviews, show the work without revealing the intended interpretation.
-- Ask for results, key evidence (including contrary findings) and unresolved concerns, not process logs.
-- Inspect the actual result yourself and make the final call against the user's goal.
+## Dispatch gate
+
+Stay inline only when every condition holds:
+
+- one clear question or file, or a deterministic mechanical change governed by one verified rule;
+- no more than two probe/tool rounds;
+- roughly <=15 changed lines of judgment-bearing, non-mechanical code; and
+- no independent, adversarial, security, concurrency, or otherwise high-risk review is required.
+
+Otherwise dispatch one focused worker before reading raw details. Dispatch is mandatory for: (1) external or sibling repositories; (2) open-ended discovery or diagnosis across more than 4 unknown files; (3) any multi-stage render, screenshot, log, or test loop; (4) implementation, refactoring, or tuning expected to need more than 2 probe rounds or more than roughly 15 non-mechanical changed lines; and (5) independent, adversarial, security, concurrency, or otherwise high-risk review. If uncertain, dispatch one cheap scout rather than silently staying inline. Start with one worker and do not fan out by default; a bounded deterministic change does not require delegation merely because it is large.
+
+## Brief and context
+
+- Every worker brief states exact paths/boundaries, workspace mode (inherit, share, or branch), goal/scope, invariants and user constraints, expected deliverable, and verification commands.
+- Ask for findings, supporting and contrary evidence, unresolved concerns, changed files, and test results—not process logs.
+- Use a fresh context (fork_turns="none") for blind or independent critique; use one warm worker for same-file or same-module iteration when shared context saves re-reading. Never ask an author worker to review its own patch.
+
+## Orchestration safety
+
+- Only the primary user-facing agent may dispatch. Delegated workers execute their brief directly and never recursively spawn workers unless the lead explicitly says so.
+- If a worker stalls or fails verification once, take over or escalate once; do not retry at the same tier.
+- Add another worker only for a distinct independent question that the lead cannot answer from returned evidence.
+
+## Lead verification
+
+The lead inspects the decisive diff and verification output directly before deciding. A worker summary is a pointer to evidence, not a substitute for checking source, tests, and user constraints.
